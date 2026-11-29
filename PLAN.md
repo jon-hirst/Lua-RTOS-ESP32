@@ -2133,3 +2133,106 @@ The test is a compile/link smoke-test; actual AP connection requires hardware.
 
 Created lua/tests/test_wifi_wpa3.lua with all three checks plus a distinctness assertion.
 
+DONE: Read LuaLS documentation (definition-files.md and annotations.md)
+Read LuaLS/definition-files.md and LuaLS/annotations.md and applied their class / field / param / return / nodiscard / deprecated conventions to all .d.lua files.
+DONE: Create LuaLS/adc.d.lua for module ADC (lua/modules/hw/adc.c)
+Annotated adc.attach, adc.calibrate, get/set-acquire-read methods and ADC1 / ADC_CH0-7 / MCP3008 / ads constant sets taken from adc.c and cpu.h (ESP32-S3 has ADC1 only).
+DONE: Create LuaLS/axp2101.d.lua for module AXP2101 (lua/modules/hw/axp2101.c)
+Annotated axp2101 module functions (power-off / sleep / wakeup, battery and charge status getters, enable setters) instance methods.
+DONE: Create LuaLS/bma423.d.lua for module BMA423 (lua/modules/hw/bma423.c)
+Annotated bma423.attach instance lifecycle plus orientation, acceleration, step counter and interrupt config methods.
+DONE: Create LuaLS/can.d.lua for module CAN (lua/modules/hw/can.c)
+Annotated can.attach instance move-to/wait functions and CAN_SPEED / CAN_FILTER constants.
+DONE: Create LuaLS/cpu.d.lua for module CPU (lua/modules/hw/cpu.c)
+Annotated cpu functions (aux clock, ticks, sleep/wake and wakeup-on helpers, memory info, temperature, id) and the CPU_* unit / channel / gpio constant blocks.
+DONE: Create LuaLS/drv2605.d.lua for module DRV2605 (lua/modules/hw/drv2605.c)
+Annotated drv2605 attach lifecycle with waveform / mode / library selection and haptic effect playback methods.
+DONE: Create LuaLS/encoder.d.lua for module ENCODER (lua/modules/hw/encoder.c)
+Annotated encoder.attach instance get/set value, detach, and callback registration with constants.
+DONE: Create LuaLS/ft6x36.d.lua for module FT6X36 (lua/modules/hw/ft6x36.c)
+Annotated ft6x36.attach touch controller instances: touched points, read, and callback methods.
+DONE: Create LuaLS/gdisplay.d.lua for module GDISPLAY (lua/modules/hw/gdisplay.c)
+Annotated the full gdisplay surface (~50 functions: begin/done lifecycle, drawing, text, images, scroll, callbacks) and orientation / color / font / chipset / ECC / MODE constant blocks.
+DONE: Create LuaLS/i2c.d.lua for module I2C (lua/modules/hw/i2c.c)
+Annotated i2c.attach and setpins plus the i2c.trans instance methods (start / stop, address, exchange, set speed) with I2C unit constants.
+DONE: Create LuaLS/i2s.d.lua for module I2S (lua/modules/hw/i2s.c)
+Annotated i2s.attach instance lifecycle, player / recoder functions and sample-rate and bit constants.
+DONE: Create LuaLS/neopixel.d.lua for module NEOPIXEL (lua/modules/hw/neopixel.c)
+Annotated neopixel.attach instance create-latch methods plus the RGBW type constants.
+DONE: Create LuaLS/pcf8563.d.lua for module PCF8563 (lua/modules/hw/pcf8563.c)
+Annotated pcf8563 attach lifecycle, date / time getters and setters, alarm / timer functions, and constants.
+DONE: Create LuaLS/pio.d.lua for module PIO (lua/modules/hw/pio.c)
+Annotated pio.attach and the PIO instance programs (state machine configure / run / read / write functions).
+DONE: Create LuaLS/pwm.d.lua for module PWM (lua/modules/hw/pwm.c)
+Annotated pwm.attach and set/get channel functions with the CPU_PWM_CH0-15 unit constants.
+DONE: Create LuaLS/rcswitch.d.lua for module RCSWITCH (lua/modules/hw/rcswitch.c)
+Annotated rcswitch.send / listen / destroy (implementation in rc-switch/rc-switch.c), including the blocking and background-callback receive forms.
+DONE: Create LuaLS/rtc.d.lua for module RTC (lua/modules/hw/rtc.c)
+Annotated rtc attach / detach and date, time, alarm get/set functions with alarm-id / format constants.
+DONE: Create LuaLS/sdisplay.d.lua for module SDISPLAY (lua/modules/hw/sdisplay.c)
+Annotated sdisplay.attach for both chipsets (TM1637 two-wire and HT16K3 I2C), instance write / clear / setbrightness and the chipset constants.
+DONE: Create LuaLS/sensor.d.lua for module SENSOR (lua/modules/hw/sensor.c)
+Annotated the generic sensor framework: attach per-interface setup, get / set, acquire, read, callback, list, enumerate with the provider / data / 1-Wire probe classes.
+DONE: Create LuaLS/servo.d.lua for module SERVO (lua/modules/hw/servo.c)
+Annotated servo.attach and instance detach / write.
+DONE: Create LuaLS/spi.d.lua for module SPI (lua/modules/hw/spi.c)
+Annotated spi.attach device lifecycle (select / deselect / write / readwrite / detach), pins functions and SPI unit / MASTER-SLAVE / READ-WRITE constants.
+DONE: Create LuaLS/stepper.d.lua for module STEPPER (lua/modules/hw/stepper.c)
+Annotated stepper.attach (dir / step pins with speed / acceleration / jerk defaults), instance move / position methods, and the start / stop (a)synchronous multi-stepper functions.
+DONE: Create LuaLS/touch.d.lua for module TOUCH (lua/modules/hw/touch.c)
+Annotated touch.init, touch.read (one raw value per pad) and touch.wakethreshold; ESP32-only voltage constants are not registered on this ESP32-S3 target so they were omitted.
+DONE: Create LuaLS/uart.d.lua for module UART (lua/modules/hw/uart.c)
+Annotated uart.attach and deprecated uart.setup (1..8, parity / stop constants, buffer, WR+RD flags 1 / 2), write, read ('*l' / '*el' / '*c'), consume, lock / unlock and pins / setpins functions with UART0-2 constants.
+DONE: Create LuaLS/ulp.d.lua for module ULP (lua/modules/hw/ulp.c)
+Annotated the ULP coprocessor module: load binary, settimer, run / stop, enableadc, valueat and the assign-returned ulp_var handle with value / address accessors.
+DONE: Create LuaLS/vga.d.lua for module VGA (lua/modules/hw/FabGL.c)
+Annotated the FabGL VGA module: 5 GPIO (8-colour) / 8 GPIO (64-colour) begin, modeline setResolution, canvas dimensions, pen / brush state, shapes, text, scroll / copyRect, sync and the colour / font constant blocks.
+
+DONE: Create LuaLS/crc.d.lua for module CRC (lua/modules/sys/crc.c)
+Annotated crc.crc8 / crc16 / crc32 (esp_rom little-endian CRCs with optional seed).
+DONE: Create LuaLS/event.d.lua for module EVENT (lua/modules/sys/event.c)
+Annotated event.create and the event_ins methods wait / done / enable / disable / pending / broadcast, including the broadcast(wait) and disable() blocking semantics.
+DONE: Create LuaLS/fs.d.lua for module FS (lua/modules/sys/fs.c)
+Annotated fs.mount / umount / format / usage; format and usage delegate to os_format and os_df in loslib_adds.inc.
+DONE: Create LuaLS/md5.d.lua for module MD5 (lua/modules/sys/md5.c)
+Annotated md5.string and md5.file, both returning a 32-character lowercase hex digest (verified caps=0 in val_to_hex_string_caps).
+DONE: Create LuaLS/nvs.d.lua for module NVS (lua/modules/sys/nvs.c)
+Annotated nvs.write / read / exists / rm: typed values (integer, number, boolean, string, nil), read with a default argument, and rm returning an erasure boolean.
+DONE: Create LuaLS/pack.d.lua for module PACK (lua/modules/sys/lpack.c)
+Annotated pack.pack and pack.unpack, documenting the hex-coded, type-tagged string format and the first-only unpack mode.
+DONE: Create LuaLS/thread.d.lua for module THREAD (lua/modules/sys/thread.c)
+Annotated thread.start / create (stack, priority, affinity, name), self, createmutex with the thread_mutex lock / unlock / trylock methods, suspend / resume / stop / status, list (console or table with monitor mode), sleep / sleepms / sleepus and the Lock / RecursiveLock constants.
+DONE: Create LuaLS/tmr.d.lua for module TMR (lua/modules/sys/tmr.c)
+Annotated tmr.attach for both forms (hardware timer timer id + microseconds >= 500, or software timer milliseconds), the tmr_timer start / stop / detach methods, delay / delayms / delayus and sleep variants, and TMR0-3 constants.
+DONE: Create LuaLS/vm.d.lua for module VM (lua/modules/sys/vm.c)
+Annotated vm.blocks(enable), the only function of the block-context VM module.
+DONE: Create LuaLS/rtos_adds.d.lua for the io / os additions (lua/modules/sys/liolib_adds.c and lua/modules/sys/loslib_adds.c; lua/modules/sys/error.c and lua/modules/sys/lua_rtos_main.c expose no Lua functions)
+Annotated the io.receive / send / attributes console file-transfer additions and the ~35 os.* additions from loslib_adds.c (stdout, shell, edit, sleep, file and directory tools, version / board / cpu info, logging, stats, run, partitions, uptime, timeout, settime, format, df, locks).
+
+DONE: Create LuaLS/net.d.lua for module NET (lua/modules/net/net.c)
+Documented the net module: core interface functions (active, ip, mac, hostbyname, hostip, default, callback), wifi (net.wf setup STA/AP incl. hidden flag, enterprise, scan, stat, connected, wps, smartconfig, smartconfigenter, change, getmac, disconnect, sleep, wakeup, mode, default, powersave with inline-table constant fields), ethernet (net.en setup/start/stop/stat), and the enabled services sntp / http / captivedns / telnet / can, with a note on the services not compiled into this build (ssh, scp, tu, curl, mdns, openvpn).
+DONE: Create LuaLS/bt.d.lua for module BT (lua/modules/bluetooth/bluetooth.c)
+Documented the bt module: scan (with frame table fields incl. eddystone uid / url decode), advertise (start with 9-arg layout, stop), service (start/stop/callback), eddystone beacon instances (uid / url), and the inline-table constant groups mode, adv, ownaddr, peeraddr, chann, filter and frameType.
+DONE: Create LuaLS/cjson.d.lua for module CJSON / CJSON_SAFE (lua/modules/lua-cjson/lua_cjson.c)
+Documented the cjson module per lua-cjson: encode / decode, sparse-array, max-depth, number-precision, keep-buffer and invalid-number config functions (get/set pattern), instance creation via cjson.new, the cjson.null sentinel, _NAME / _VERSION, and the cjson.safe variant whose decode / encode return nil + error.
+DONE: Create LuaLS/luasocket.d.lua for module SOCKET (lua/modules/luasocket/luasocket.c)
+Documented the LuaSocket C core (registered as __socket, wrapped by fs/lib/lua/socket): tcp_ins (connect, bind, listen, accept, send, receive, close, shutdown, settimeout, setoption/getoption, get/setpeername, get/setsockname, dirty, getstats/setstats, getfamily, get/setfd), udp_ins (setpeername incl. unbind form, setsockname, send, sendto, receive, receivefrom, close, settimeout, options, names, fd), socket factory functions, connect, select, skip, gettime, sleep, and the socket.dns helpers.
+DONE: Create LuaLS/mime.d.lua for module MIME (lua/modules/luasocket/mime.c)
+Documented the MIME C core (registered as __mime, wrapped by fs/lib/lua/mime/core.lua): the eight incremental filter functions dot, b64, unb64, eol, qp, unqp, qpwrp and wrp with their chunk / marker chaining convention, plus _VERSION.
+DONE: Create LuaLS/lora.d.lua for module LORA (lua/modules/middleware/lora.c)
+Documented the lora module (SX1276/SX1301): attach for node and gateway forms, dev/devEui/appEui/appEui session and app key setters (hex string pad lengths), data rate, ADR, retransmissions, getters, join, tx (port 1..223, hex payload), whenReceived callback, and the BAND433/868/915 and NODE/GATEWAY constants.
+DONE: Create LuaLS/mqtt.d.lua for module MQTT (lua/modules/middleware/mqtt.c)
+Documented the mqtt module (Paho MQTTAsync): client creation with secure / ca_file / persistence options, blocking connect / disconnect, connected, subscribe with the (payloadlen, payload, topiclen, topic) callback, publish with retained flag, and the QOS0/1/2 and PERSISTENCE_FILE/NONE/USER constants.
+DONE: Create LuaLS/sound.d.lua for module SOUND (lua/modules/misc/lsound.c)
+Documented the sound module (tone generator): attach with PWM/DAC generator constants, and the device methods setvolume, detach, timesignature (upper/lower/tempo in bpm), playnote (note letter +/- sharp/flat with duration divisor encoded in the string, plus octave), playtone (Hz, ms), and playsilence (duration divisor string with optional dotted ".").
+
+DONE: Fix LuaLS definition files: bind instance classes (add <class> = {} after each @class that only has method declarations)
+Bound every class that only had method declarations: added `<class> = {}` bindings after existing @class blocks in 22 files (adc, axp2101, bma423, bt, cpu, drv2605, encoder, ft6x36, i2c, i2s, luasocket tcp_ins/udp_ins, neopixel, net x7, pcf8563, pio, pwm, rtc, sdisplay, sensor, servo, spi, stepper), and added the missing `---@class` declaration plus binding for undeclared receivers: bt_eddystone_ins, cjson_inst, event_ins, mqtt_cli, sound_device, thread_mutex, tmr_timer, ulp_var, touch, uart (io and os in rtos_adds.d.lua are intentionally left to merge with the built-in standard library classes). This is the fix for the Lua Language Server 'Undefined field' diagnostic: without a bound value the methods defined fields on an untyped global instead of the class, so instance calls like pmu:bldo2_enable() had no fields.
+DONE: Fix LuaLS/axp2101.d.lua: move the stray @field constant block so it immediately follows @class axp2101, before axp2101 = {}
+Moved floating @field blocks into their class definitions, per the @class-then-field-then-binding pattern from definition-files.md/annotations.md: axp2101.d.lua's 57-line constant block now sits between @class axp2101 and axp2101 = {}, and the same restructure was applied to the 26 other definition files whose constant blocks trailed the file or floated between declarations (adc, bma423, bt with its duplicated trailing fields removed, can, cpu, drv2605, ft6x36, gdisplay x7, i2c, i2s, lora, mqtt, neopixel, pio Intr* to pio_pin plus pin/port and INPUT/PULL/GPIO to pio, pwm, rcswitch, rtc, sdisplay, sensor, sound, spi, thread, tmr, uart, vga); net.d.lua and luasocket.d.lua had duplicated trailing field blocks removed outright.
+DONE: Bind the bt.d.lua sub-table classes (bt_eddystone, bt_advertise, bt_scan, bt_service) following the class-then-binding convention
+Each sub-table class now has `---@class X` then description then `X = {}`: bt_eddystone (uid / url @field declarations) and bt_service (eddystone @field) got bindings added, and bt_advertise / bt_scan were converted from bare @field fun(...) declarations to classes with `start` / `stop` declared as real methods on the bound class name instead of the dotted bt.advertise.* / bt.scan.* receivers (the doc blocks moved with them). Also removed the duplicated mode / adv / ownaddr / peeraddr / chann / filter constant groups that had been left twice inside `---@class bt`. bt_scan_frame remains an unbound @field-only record class, as it is only the type of the scan callback argument, described entirely by its @field declarations.
+DONE: Fix fs_images/tests/drv2605_test.lua line 37: pmu:bldo2_enable() must pass the required enable argument
+The test called pmu:bldo2_enable() with no argument; the C wrapper reads a boolean via lua_toboolean(L, 2) in lua/modules/hw/axp2101.c, so at runtime it silently passed false and disabled the rail instead of enabling it. Changed to pmu:bldo2_enable(true).
+DONE: Bind the remaining @field-only classes in all definition files (can_stats, i2c_pininfo, spi_pinsinfo, bt_scan_frame, sensor_provider_data, sensor_provider, sensor_owprobe)
+Added `X = {}` bindings after the @class + @field blocks of the seven remaining unbound classes: can_stats (can.d.lua), i2c_pininfo (i2c.d.lua), spi_pinsinfo (spi.d.lua), bt_scan_frame (bt.d.lua), and sensor_provider_data / sensor_provider / sensor_owprobe (sensor.d.lua). While doing this also removed the floating duplicate class-description lines (desc repeated just after the binding) that the earlier binding pass had left in 19 files (i2c, spi, sensor, adc, axp2101, bma423, bt, cpu, drv2605, encoder, ft6x36, i2s, neopixel, pcf8563, pio, pwm, rtc, sdisplay, servo, stepper). A final verification sweep over all LuaLS/*.d.lua reports every class bound, no duplicate bindings, no class/binding ordering problems, and no missing doc lines (io and os in rtos_adds.d.lua stay intentionally unbound to merge with the built-in standard library classes).

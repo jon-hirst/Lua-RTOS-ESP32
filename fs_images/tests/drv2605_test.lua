@@ -34,7 +34,7 @@ end
 
 print("Power on")
 pmu = axp2101.setup()
-pmu:bldo2_enable()
+pmu:bldo2_enable(true)
 
 banner("Setup")
 print("Initialising DRV2605 on I2C0 (SDA=GPIO10, SCL=GPIO11)...")
