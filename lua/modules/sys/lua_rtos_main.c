@@ -259,8 +259,15 @@ void doREPL (lua_State *L) {
             status = luaL_loadbuffer(L, line, len, "=stdin");
 
             while (repl_incomplete(L, status)) {
-                if (!luaos_pushline(L, 0))
+                /* Unsubscribe from TWDT while waiting for more input at the
+                 * secondary prompt — the task is intentionally idle here. */
+                esp_task_wdt_delete(NULL);
+                if (!luaos_pushline(L, 0)) {
+                    esp_task_wdt_add(NULL);
                     break;
+                }
+                esp_task_wdt_add(NULL);
+
                 lua_pushliteral(L, "\n");
                 lua_insert(L, -2);
                 lua_concat(L, 3);                       /* join prev+"\n"+new */

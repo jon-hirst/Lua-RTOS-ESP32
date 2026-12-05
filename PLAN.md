@@ -2236,3 +2236,28 @@ DONE: Fix fs_images/tests/drv2605_test.lua line 37: pmu:bldo2_enable() must pass
 The test called pmu:bldo2_enable() with no argument; the C wrapper reads a boolean via lua_toboolean(L, 2) in lua/modules/hw/axp2101.c, so at runtime it silently passed false and disabled the rail instead of enabling it. Changed to pmu:bldo2_enable(true).
 DONE: Bind the remaining @field-only classes in all definition files (can_stats, i2c_pininfo, spi_pinsinfo, bt_scan_frame, sensor_provider_data, sensor_provider, sensor_owprobe)
 Added `X = {}` bindings after the @class + @field blocks of the seven remaining unbound classes: can_stats (can.d.lua), i2c_pininfo (i2c.d.lua), spi_pinsinfo (spi.d.lua), bt_scan_frame (bt.d.lua), and sensor_provider_data / sensor_provider / sensor_owprobe (sensor.d.lua). While doing this also removed the floating duplicate class-description lines (desc repeated just after the binding) that the earlier binding pass had left in 19 files (i2c, spi, sensor, adc, axp2101, bma423, bt, cpu, drv2605, encoder, ft6x36, i2s, neopixel, pcf8563, pio, pwm, rtc, sdisplay, servo, stepper). A final verification sweep over all LuaLS/*.d.lua reports every class bound, no duplicate bindings, no class/binding ordering problems, and no missing doc lines (io and os in rtos_adds.d.lua stay intentionally unbound to merge with the built-in standard library classes).
+
+DONE: Fix REPL TWDT panic when idling at the secondary ">>" prompt
+
+Entering a nested statement such as `while true do<newline>` at the interactive
+prompt shows the second-level prompt, then after 5 seconds the device panics with
+a backtrace. Sequence: doREPL (lua/modules/sys/lua_rtos_main.c:238-269) only
+brackets the FIRST luaos_pushline call with esp_task_wdt_delete(NULL) /
+esp_task_wdt_add(NULL). After the first line, it resubscribes to the task watchdog,
+and the multiline collection loop (lua_rtos_main.c:261-269) then calls
+luaos_pushline(L, 0) again — blocking in linenoise/console input at ">> " while the
+task is TWDT-subscribed and cannot feed it (no VM code runs, so vm_hook never fires).
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=5 with CONFIG_ESP_TASK_WDT_PANIC=y (sdkconfig:1696-1699)
+turns the idle time into a panic/reset after exactly 5 s. Fix: move the
+esp_task_wdt_delete(NULL)/esp_task_wdt_add(NULL) pair to bracket every
+luaos_pushline call, including the one in the multiline loop, so the Lua task is
+always unsubscribed from the TWDT while blocked waiting for user input.
+
+Fix applied in lua/modules/sys/lua_rtos_main.c: the multiline collection loop in
+doREPL now wraps each luaos_pushline(L, 0) call with esp_task_wdt_delete(NULL)
+before the read and esp_task_wdt_add(NULL) after it, so reads at the secondary
+">> " prompt block with the Lua task unsubscribed from the TWDT. The EOF path
+(pushline returns 0) resubscribes before breaking so execution stages run in a
+consistent state; the WDT stays active during parsing and execution, where vm_hook
+continues to feed it. Verified on hardware: idling over 5 s at the ">>" prompt no
+longer panics; `while true do` + `end` runs and Ctrl-C still produces "interrupted!".
