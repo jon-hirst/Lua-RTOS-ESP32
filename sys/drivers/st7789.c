@@ -151,7 +151,7 @@ driver_error_t *st7789_init(uint8_t chip, uint8_t orientation, uint8_t address) 
 
 	// Init SPI bus
 	if (caps->device == -1) {
-		if ((error = spi_setup(CONFIG_LUA_RTOS_GDISPLAY_SPI, 1, CONFIG_LUA_RTOS_GDISPLAY_CS, 0, 40000000, SPI_FLAG_WRITE | SPI_FLAG_NO_DMA, &caps->device))) {
+		if ((error = spi_setup(CONFIG_LUA_RTOS_GDISPLAY_SPI, 1, CONFIG_LUA_RTOS_GDISPLAY_CS, 0, 40000000, SPI_FLAG_WRITE, &caps->device))) {
 			return error;
 		}
 	}
