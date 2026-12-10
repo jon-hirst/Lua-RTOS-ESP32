@@ -88,16 +88,38 @@
 
 #include <endian.h>
 
+/*
+ * htole16/htole32/le16toh/le32toh fallback definitions.
+ * <endian.h> above normally provides these; only define here if the
+ * system headers did not, to avoid "redefined" warnings (e.g. against
+ * idf-replacements/newlib/platform_include/endian.h on ESP32).
+ */
 #if (BYTE_ORDER == BIG_ENDIAN)
+#ifndef htole16
 #define htole16(x) __builtin_bswap16(x)
+#endif
+#ifndef htole32
 #define htole32(x) __builtin_bswap32(x)
+#endif
+#ifndef le16toh
 #define le16toh(x) __builtin_bswap16(x)
+#endif
+#ifndef le32toh
 #define le32toh(x) __builtin_bswap32(x)
+#endif
 #else
+#ifndef htole16
 #define htole16(x) (x)
+#endif
+#ifndef htole32
 #define htole32(x) (x)
+#endif
+#ifndef le16toh
 #define le16toh(x) (x)
+#endif
+#ifndef le32toh
 #define le32toh(x) (x)
+#endif
 #endif
 
 #define ROMFS_PA(t, addr) ((t)((((uint32_t)addr) == 0xffffffff)?NULL:(fs->base + ((uint32_t)addr))))

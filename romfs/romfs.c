@@ -211,11 +211,18 @@ static int traverse(romfs_t *fs, const char *path, romfs_entry_t **entry, int cr
         // The file system doesn't contain any entry yet, then create a new entry
         component = strtok_r(rest, "/", &rest);
 
-        if (creat && ((ret = add_entry(fs, component, NULL, entry, type)) != ROMFS_ERR_OK)) {
-            return ret;
-        }
+        // Only create an entry if this is the last path component. After the
+        // last token rest points to the terminating '\0' (never NULL), so the
+        // test must accept an empty string too. Don't create intermediate
+        // components: for a multi-level path let the loop below create only
+        // the last component, in its (missing) parent.
+        if (creat && (!rest || !*rest)) {
+            if ((ret = add_entry(fs, component, NULL, entry, type)) != ROMFS_ERR_OK) {
+                return ret;
+            }
 
-        fs->child = *entry;
+            fs->child = *entry;
+        }
 
         return ROMFS_ERR_NOENT;
     }
@@ -246,7 +253,9 @@ static int traverse(romfs_t *fs, const char *path, romfs_entry_t **entry, int cr
             // The entry was not found, create it, if it corresponds to the last
             // path component
 #ifdef MKROMFS
-            if (!rest) {
+            // After the last token rest points to the terminating '\0' (never
+            // NULL), so the last-component test must accept an empty string
+            if (!rest || !*rest) {
                 if (creat && ((ret = add_entry(fs, component, parent, entry, type)) != ROMFS_ERR_OK)) {
                     return ret;
                 }

@@ -398,7 +398,7 @@
             {
                 "id": "TTGO-T-WATCH-S3",
                 "description": "TTGO T-WATCH-S3",
-                "filesystem": "default"
+                "filesystem": "gdisplay"
             }
         ]
     },

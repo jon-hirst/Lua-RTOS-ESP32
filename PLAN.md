@@ -2261,3 +2261,135 @@ before the read and esp_task_wdt_add(NULL) after it, so reads at the secondary
 consistent state; the WDT stays active during parsing and execution, where vm_hook
 continues to feed it. Verified on hardware: idling over 5 s at the ">>" prompt no
 longer panics; `while true do` + `end` runs and Ctrl-C still produces "interrupted!".
+
+DONE: Write fs_images/gdisplay/square.lua — a script that draws a centred square
+
+Created fs_images/gdisplay/square.lua. The script initialises the display only
+if not already initialised (following the gdisplay.gettype() < 0 pattern from
+st7789_test.lua, gdisplay.ST7789 + gdisplay.PORTRAIT), queries the screen size
+with gdisplay.getscreensize() so the 20% sizing adapts to any display, and
+computes the square as (W * 20) // 100 centred with (W - size) // 2 /
+(H - size) // 2. The 2-pixel-wide red border is drawn as four filled
+gdisplay.rect(x, y, w, h, RED, RED) edges (top, bottom, left, right), and the
+centre is filled red with gdisplay.rect(x + 2, y + 2, size - 4, size - 4,
+gdisplay.RED, gdisplay.RED). A summary line is printed to the console. On the
+project's 240x240 ST7789 the square is 48x48 px at (96,96).
+
+DONE: Fix "htole16 redefined" build warning in romfs/romfs.h
+
+ROMFS build failed with: /home/jon/Lua-RTOS-ESP32-v5.5/romfs/romfs.h:97:9:
+warning: "htole16" redefined (previous definition at
+idf-replacements/newlib/platform_include/endian.h:72:9).
+
+Cause: romfs.h includes <endian.h> (line 89), which on ESP32 resolves to the
+idf-replacements header that already defines htole16/htole32/le16toh/le32toh
+with correct _BYTE_ORDER handling. romfs.h then unconditionally redefined all
+four macros at lines 91-101, triggering the redefinition warning; the bare
+(x) definitions also lacked the (uint16_t)/(uint32_t) casts of the system ones.
+
+Fix (romfs/romfs.h:91-121): each of the eight #define lines now wrapped in
+#ifndef <macro> ... #endif guards inside the existing BYTE_ORDER branches.
+When the system <endian.h> provides a macro (ESP32 idf-replacements, glibc host
+builds of the MKROMFS tool) the system definition wins; the romfs.h fallbacks
+still apply on any platform whose headers don't define them. Behaviour on the
+always-little-endian ESP32 target is unchanged. Verified by grep that no other
+project file (outside idf-replacements) defines these macros unconditionally
+(only 3 htole32 redefinition sites remain in romfs.h itself, all now guarded).
+
+DONE: Restore mkromfs host tool from git history
+
+- Restored mkromfs.c verbatim from commit 02ee91e2 (components/mkromfs/src)
+  into /home/jon/Lua-RTOS-ESP32-v5.5/mkromfs/src/mkromfs.c. The tool packs a
+  directory tree into a ROMFS image (mkromfs -c <dir> -i <image>), built
+  against the top-level romfs/ implementation.
+- Added mkromfs/src/Makefile (host gcc, ROMFS_SRC=../../romfs, dependency on
+  sources so make rebuilds when romfs.c changes). Builds clean; smoke test
+  with a nested tree (file.txt, sub/inner.txt) packs 75 bytes correctly.
+- Fixed a latent bug in romfs/romfs.c traverse() (#ifdef MKROMFS creation
+  path only, no effect on firmware code): the last-path-component test
+  `if (!rest)` never fired because strtok_r's save pointer points to the
+  terminating '\0' (never NULL) after the final token — confirmed
+  empirically. Entries could never be created once the root had any entry,
+  and the empty-fs shortcut block would mis-create the first component for
+  multi-level paths. Both sites now test `!rest || !*rest`, and the
+  shortcut block only creates when the first token is the last component.
+  mkromfs now packs directories correctly (verified). Rebuild of mkromfs
+  and ROMFS re-verification pending firmware build (next step).
+
+DONE: Add CMake rules to build romfs.img and produce the Xtensa object
+
+Added cmake/romfs.cmake (included from the root CMakeLists.txt after
+cmake/fs.cmake), active when CONFIG_LUA_RTOS_USE_ROM_FS=y:
+
+- Builds the mkromfs host tool on demand via an OUTPUT-rule over
+  mkromfs/src (make -C mkromfs/src).
+- add_custom_target(romfs_content ALL): always re-runs at every build;
+  re-assembles build/tmp-fs by invoking cmake/fs-prepare.cmake in script
+  mode with FS_ROOT_PATH / BOARD_FILE_SYSTEM (same inputs the flashfs
+  target passes) and touches a stamp file recorded as BYPRODUCT. The
+  stamp forces the image rule to re-run every build so the firmware
+  always embeds a fresh ROMFS, without the staleness of a plain
+  OUTPUT-rule.
+- add_custom_command(OUTPUT romfs.img romfs.img.o): runs mkromfs -c
+  tmp-fs -i romfs.img, then xtensa objcopy -I binary
+  -O elf32-xtensa-le -B xtensa --rename-section .data=.rodata.romfs
+  --redefine-sym _binary_romfs_img_start=_romfs_start
+  --redefine-sym _binary_romfs_img_end=_romfs_end
+  --strip-symbol _binary_romfs_img_size. objcopy is located via
+  find_program on xtensa-${IDF_TARGET}-elf-objcopy /
+  xtensa-esp-elf-objcopy.
+- Section renamed to .rodata.romfs (instead of .romfs) so the generated
+  flash sections script places it with *(.rodata.*) in the flash rodata
+  region; avoids nondeterministic orphan-section placement in DRAM.
+- WORKING_DIRECTORY fixed to the project root for the fs-prepare
+  invocation: the script relies on CMAKE_SOURCE_DIR, which follows the
+  working directory (first build attempt failed with "include could not
+  find requested file: build/build/config/sdkconfig.cmake").
+- First CMake layout attempt with add_custom_target + target_link_libraries
+  failed on ninja ("romfs.img.o needed by Lua-RTOS.elf, missing and no
+  known rule to make it") because a custom target does not register a
+  rule producing the file; fixed with the OUTPUT-rule + stamp design and
+  target_sources on the ELF.
+
+DONE: Link the generated romfs object into the firmware
+
+The object is attached to the firmware executable (target created in the
+root directory scope, so root-level cmake can modify it) with
+target_sources("${CMAKE_PROJECT_NAME}.elf" PRIVATE romfs.img.o) and
+add_dependencies on romfs_content. A plain .o on the link line is always
+included, so there are no archive pull-order problems with libsys.a,
+which references _romfs_start from sys/vfs/romfs.c. No whole-archive or
+linker fragment needed.
+
+DONE: Verify ROMFS build completes and _romfs_start is defined in the ELF
+
+idf.py build succeeds (BUILD_EXIT=0). Verification on build/Lua-RTOS.elf:
+
+- nm: _romfs_start = 0x3c120120, _romfs_end = 0x3c129b10 (span
+  0x99f0 = 39408 bytes = exactly the packed build/romfs.img size).
+- Lua-RTOS.map: .rodata.romfs 0x3c120120 0x99f0 romfs.img.o — placed in
+  the ESP32-S3 flash mapped rodata region (0x3c120000), not DRAM.
+- strings on build/romfs.img show the fs_images/default content packed
+  (autorun.lua, config.lua, system.lua, examples/), so the firmware
+  carries the current file system image; updating the Lua scripts and
+  re-flashing the firmware now updates ROMFS with no separate flashfs
+  step. Runtime behaviour (ROMFS mount at boot, /romfs content readable)
+  still needs on-hardware confirmation.
+
+DONE: Add TTGO-T-WATCH-S3 BOARD_ID branch to cmake/board.cmake
+
+The BOARD_ID selection chain in cmake/board.cmake had no branch for
+CONFIG_LUA_RTOS_FIRMWARE_TTGO_T_WATCH_S3, so with that firmware selected
+BOARD_ID fell through to the else -> "GENERIC" and selection.py returned
+filesystem "default": ROMFS (and SPIFFS flashfs) content was always packed
+from fs_images/default instead of the intended fs_images/gdisplay.
+
+Fix: added a TTGO-T-WATCH-S3 elseif branch between TTGO-LORA32-OTA and
+GENERIC in the chain (board.cmake:83-84). boards/boards.json:489 and
+boards/supported_boards.json:401 already map the TTGO-T-WATCH-S3 board id
+to filesystem "gdisplay", so after the branch is added selection.py returns
+"gdisplay" (verified: python3 boards/selection.py TTGO-T-WATCH-S3
+filesystem -> gdisplay). Rebuild to be carried out by the user; after it
+the ROMFS image embedded in the firmware should contain fs_images/gdisplay
+content (square.lua, st7789_test.lua, etc.), verifiable with strings on
+build/romfs.img.

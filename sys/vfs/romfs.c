@@ -67,7 +67,7 @@
 #include <sys/mutex.h>
 #include <sys/list.h>
 #include <sys/fcntl.h>
-#include <sys/vfs/vfs.h>
+#include <vfs.h>
 #include <dirent.h>
 
 static int vfs_romfs_open(const char *path, int flags, int mode);
