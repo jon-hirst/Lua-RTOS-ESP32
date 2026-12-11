@@ -289,3 +289,53 @@ int luaos_main (void) {
 
   return (result && status == LUA_OK) ? EXIT_SUCCESS : EXIT_FAILURE;
 }
+
+/* --------------------------------------------------------------------------
+ * Linker pull for the cjson module registry.
+ *
+ * The Lua module registry works by collecting every .lua_libs1 fragment in
+ * the final link (KEEP in the generated flash sections script) and iterating
+ * them from the lua_libs1 anchor at startup (luaos_open_modules). A KEEP
+ * cannot rescue an archive member that nothing pulls, and nothing else
+ * references luaopen_cjson: the registration entry is data, not a code
+ * reference, so lua_cjson.c.o would be skipped entirely and the cjson module
+ * would silently vanish from the firmware. Take the address of luaopen_cjson
+ * from this (always linked) translation unit to force the pull.
+ * -------------------------------------------------------------------------- */
+#if CONFIG_LUA_RTOS_LUA_USE_CJSON
+extern int luaopen_cjson (lua_State *L);
+/* Externally visible (not static): the optimizer would otherwise fold the
+ * unused static pointer away, removing the reference that pulls in the
+ * member. */
+const void *const keep_luaopen_cjson __attribute__((used, unused)) =
+    (const void *)luaopen_cjson;
+#endif
+
+/* --------------------------------------------------------------------------
+ * Linker pull for the luasocket module registry.
+ *
+ * Same archive-member pull problem as cjson above: MODULE_REGISTER_RAM
+ * (SOCKET, __socket, ...) in luasocket.c only contributes data to the
+ * collected .lua_libs1 section, and nothing references
+ * luaopen_socket_core, so the member would be skipped unless something
+ * takes its address from an always-linked translation unit.
+ * -------------------------------------------------------------------------- */
+#if CONFIG_LUA_RTOS_LUA_USE_SOCKET
+extern int luaopen_socket_core (lua_State *L);
+const void *const keep_luaopen_socket_core __attribute__((used, unused)) =
+    (const void *)luaopen_socket_core;
+#endif
+
+/* --------------------------------------------------------------------------
+ * Linker pull for the mime module registry.
+ *
+ * Same archive-member pull problem as cjson/socket above: the
+ * MODULE_REGISTER_RAM(MIME, mime, ...) entry in mime.c only contributes
+ * data to the collected .lua_libs1 section and nothing references
+ * luaopen_mime_core, so the member would be skipped without this reference.
+ * -------------------------------------------------------------------------- */
+#if CONFIG_LUA_RTOS_LUA_USE_MIME
+extern int luaopen_mime_core (lua_State *L);
+const void *const keep_luaopen_mime_core __attribute__((used, unused)) =
+    (const void *)luaopen_mime_core;
+#endif

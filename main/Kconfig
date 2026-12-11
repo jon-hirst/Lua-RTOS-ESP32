@@ -1944,6 +1944,11 @@ menu "Lua RTOS"
                bool "Include socket module in build"
                default y
 
+            config LUA_RTOS_LUA_USE_MIME
+               depends on LUA_RTOS_LUA_USE_SOCKET
+               bool "Include mime module in build"
+               default y
+
             config LUA_RTOS_LUA_USE_SOUND
                bool "Include sound module in build"
                default y
@@ -1954,6 +1959,7 @@ menu "Lua RTOS"
 
             config LUA_RTOS_LUA_USE_SCP_NET
                depends on LUA_RTOS_LUA_USE_NET
+               depends on LUA_RTOS_USE_SSH_SERVER
                bool "Include scp support in net module"
                default y
 

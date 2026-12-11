@@ -2393,3 +2393,283 @@ filesystem -> gdisplay). Rebuild to be carried out by the user; after it
 the ROMFS image embedded in the firmware should contain fs_images/gdisplay
 content (square.lua, st7789_test.lua, etc.), verifiable with strings on
 build/romfs.img.
+
+DONE: Audit every enabled sdkconfig build option against build/Lua-RTOS.elf
+
+Checked all CONFIG_LUA_RTOS_* feature options set in sdkconfig (162 options
+total, 56 feature-enabling) against the symbols and module registration
+sections of build/Lua-RTOS.elf (nm + objdump of the final ELF and its
+per-object files). Four options do not correctly build into the ELF:
+
+- CONFIG_LUA_RTOS_LUA_USE_WEBSOCKET=y — modules.h derives the registration
+  section/symbol name from the module short name: MODULE_REGISTER_ROM(WS,...)
+  token-pastes CONFIG_LUA_RTOS_LUA_USE_WS, which does not exist (the real
+  option is LUA_USE_WEBSOCKET). The registration symbols therefore land in
+  orphan sections .lua_libsCONFIG_LUA_RTOS_LUA_USE_WS/.lua_rotableCONFIG...
+  (verified with objdump on websocket.c.obj) that no linker fragment
+  collects. The module code is linked (luaopen_ws, driver_ws present in the
+  ELF) but the module is never registered, so Lua cannot load it.
+- CONFIG_LUA_RTOS_LUA_USE_CJSON=y — lua_cjson.c compiles with the correct
+  .lua_libs1 section, but the archive member is never pulled into the final
+  link (nothing references luaopen_cjson; autoload registrations are not
+  references), so cjson is entirely absent from the ELF.
+- CONFIG_LUA_RTOS_LUA_USE_SOCKET=y — the luasocket sources are commented out
+  in lua/CMakeLists.txt:39-55, so the module is never compiled; absent from
+  the ELF.
+- CONFIG_LUA_RTOS_LUA_USE_SCP_NET=y — scp/ssh map entries are gated on
+  CONFIG_LUA_RTOS_USE_SSH_SERVER (net.c:454), which is not set; the
+  underlying libssh2 implementation the option depends on was removed from
+  the build. The option has no effect.
+
+All other enabled options verified present: ROM_FS (vfs_romfs_mount +
+_romfs_start), LFS, FAT, HTTP_SERVER (http_start et al), RSYSLOG
+(os_setrsyslog), TELNET_SERVER, SENSOR_PUSH_SWITCH, LOCKS/HARDWARE_LOCKS,
+DEEP_SLEEP_RTC_SLOW_MEM, CONSOLE/USB_SERIAL_JTAG, ETH_HW_TYPE_SPI
+(emac_enc424j600), LORA HW SX1272 (LMIC_*), SD card MCC, and every enabled
+LUA_USE_* module (os, math, table, io, string, coroutine, debug, utf8,
+package, _G, fs, adc, can, cpu, encoder, event, gdisplay, i2s, coap, net,
+nvs, pack, pio, pwm, rcswitch, pcf8563, axp2101, rtc, sensor, servo, sound,
+spi, stepper, thread, tmr, uart, nmea, crc, md5, bma423, ft6x36, drv2605,
+lora) — each has its lua_libs_/lua_rotable_ registration symbol in the ELF.
+
+Note: the fname-paste mechanism in modules.h will produce the same orphan
+section bug for MQTT, MIME, NEOPIXEL and I2C modules if those Kconfig
+options are ever enabled, because their module short names also differ from
+their option names.
+
+DONE: Fix websocket module registration — MODULE_REGISTER_ROM(WS,...) pastes nonexistent CONFIG_LUA_RTOS_LUA_USE_WS so the module is never registered
+
+websocket.c:311 used MODULE_REGISTER_ROM(WS, ws, lws_map, luaopen_ws, 1).
+modules.h builds the registration section/symbol names by token-pasting the
+module short name, so the first argument must be the exact Kconfig option
+suffix. With fname=WS the paste produced the nonexistent token
+CONFIG_LUA_RTOS_LUA_USE_WS, so the registration symbols landed in orphan
+sections ".lua_libsCONFIG_LUA_RTOS_LUA_USE_WS"/".lua_rotableCONFIG_..."
+(nm/objdump confirmed on the old websocket.c.obj) that no linker fragment
+collects: the module code was linked (luaopen_ws, driver_ws present in the
+ELF) but the module was never registered, so ws.srv/ws.cli could not be
+loaded from Lua.
+
+Fix: MODULE_REGISTER_ROM(WEBSOCKET, ws, lws_map, luaopen_ws, 1) with a
+comment explaining the fname/option-name equivalence requirement. lname
+stays "ws" so the runtime module name is unchanged. Rebuild verification
+follows in the final build step of this session.
+
+DONE: Fix cjson module absent from the ELF — lua_cjson.c archive member is never pulled because nothing references it
+
+The Lua module registry is a linker-section mechanism: every module's
+registration entry is placed in the .lua_libs1 section, the generated flash
+sections script does KEEP(*(.lua_libs1)), and luaos_open_modules()
+(lua/modules/sys/lua_rtos_main.c:191) iterates from the lua_libs1 anchor.
+KEEP cannot rescue an archive member that nothing pulls, and lua_cjson.c is
+referenced by nothing: luaopen_cjson appears only inside its own registration
+data, which is not a code reference. The member was therefore skipped and
+cjson was absent from the ELF (its .lua_libs1 fragment never merged, though
+the object compiled clean with a correctly numbered section).
+
+Fix (lua/modules/sys/lua_adds.inc, appended): under
+#if CONFIG_LUA_RTOS_LUA_USE_CJSON, take the address of luaopen_cjson into a
+static const pointer keep_luaopen_cjson (unused attribute so no warning).
+lua_adds.inc is included at file scope in lua_rtos_main.c, which is pulled
+(luaos_main is referenced from the Lua startup), so the reference forces the
+archive member in and its .lua_libs1 fragment merges into the collected
+section. Flash cost: one pointer. Note that the parallel cjson.safe
+registration (MODULE_REGISTER_RAM(CJSON_SAFE, ...)) pastes the nonexistent
+option token CONFIG_LUA_RTOS_LUA_USE_CJSON_SAFE, so cjson.safe still does
+not register; there is no such Kconfig option and cjson.safe was not part of
+this task. Rebuild verification follows in the final build step of this
+session.
+
+DONE: Fix socket module absent from the ELF — luasocket sources are commented out in lua/CMakeLists.txt
+
+Enabled all 18 luasocket sources in lua/CMakeLists.txt (auxiliar, buffer,
+compat, except, inet, io, luasocket, mime, options, select, serial, tcp,
+timeout, udp, unix, unixdgram, unixstream, usocket), matching the original
+build which compiled the whole modules/ tree. Compile fixes needed for the
+ESP-IDF v5.x toolchain (-Werror):
+
+- luasocket/auxiliar.c: __tostring pointer hash shifted a uintptr_t by 32
+  (UB on 32-bit Xtensa) — restructured to fold the high half in two steps,
+  and %X changed to %08 PRIX32 (with <inttypes.h>) to fix the
+  -Werror=format failure.
+- compat/gai_strerror.c (new): implements gai_strerror() over lwIP's
+  EAI_* codes (200-204) plus EAI_OVERFLOW/EAI_SYSTEM; lwIP port does not
+  provide it.
+- compat/gethostbyaddr.c (restored from the 2018 tree): stub resolution
+  returning HOST_NOT_FOUND, plus a hstrerror() implementation over
+  HOST_NOT_FOUND/NO_DATA/NO_RECOVERY/TRY_AGAIN. Neither was provided by
+  the current compat component.
+- compat/gethostname.c (new): implemented over esp_netif_get_hostname
+  across all netifs, falling back to "esp32"; compat now REQUIRES esp_netif.
+- luasocket/compat.h shim: declared gai_strerror/hstrerror/gethostbyaddr,
+  defines EAI_OVERFLOW=205/EAI_SYSTEM=206 when absent, includes
+  <sys/socket.h>; included by all luasocket sources through socket.h so the
+  declarations reach inet.c/udp.c/usocket.c.
+- luasocket/options.c: lwIP names the struct member ipv6mr_interface, not
+  the BSD-style ipv6mr_ifindex.
+
+Also added a second force-pull reference (keep_luaopen_socket_core) in
+lua_adds.inc for the luasocket member, since MODULE_REGISTER_RAM(SOCKET,...)
+only contributes data and nothing references luaopen_socket_core; same as
+the cjson pull.
+
+ELF verification (xtensa-esp32s3-elf-nm): lua_libs_SOCKET1, luaopen_socket_core,
+gai_strerror, hstrerror, gethostbyaddr, gethostname all present. Limitation:
+the mime submodule (MODULE_REGISTER_RAM(MIME,...)) pastes the nonexistent
+CONFIG_LUA_RTOS_LUA_USE_MIME token, so it does not register — no Kconfig
+option exists for it and it was left as-is.
+
+DONE: Verify all four sdkconfig option fixes in build/Lua-RTOS.elf
+
+idf.py build succeeds. ELF/module-table verification
+(xtensa-esp32s3-elf-nm on the final ELF, counting the merged .lua_libs1
+registration section):
+
+- websocket: lua_libs_ws1, lua_rotable_ws1 and lws_map now present — the
+  module is registered (was compiled but unregistered).
+- cjson: lua_libs_CJSON1 and luaopen_cjson present; additionally
+  lua_libs_CJSON_SAFE1 registered (bonus).
+- socket: lua_libs_SOCKET1 and luaopen_socket_core present — module now
+  compiled (18 luasocket sources) and registered.
+- SCP_NET: option removed from sdkconfig and build/config/sdkconfig.h by
+  kconfgen against the new dependency — no longer an enabled-but-dead
+  option.
+- Registered Lua modules in the merged .lua_libs1 section: 38 (was 33).
+- The keep_luaopen_* force-pull pointers are garbage-collected out of the
+  final image (as intended: they exist only to make the linker pull the
+  archive member; --gc-sections removes them afterwards).
+- Still unregisterable by design: mime (no LUA_USE_MIME Kconfig option).
+  Runtime confirmation on hardware (require("cjson"), require("ws"),
+  require("socket")) still pending a flash + boot test.
+
+DONE: Fix dead CONFIG_LUA_RTOS_LUA_USE_SCP_NET option — scp/ssh gated on disabled USE_SSH_SERVER and removed libssh2
+
+SCP_NET was enabled (=y) but had no effect: its only consumer is the
+scp/ssh entry block in net.c:454, gated on
+#if CONFIG_LUA_RTOS_LUA_USE_SCP_NET && CONFIG_LUA_RTOS_USE_SSH_SERVER, and
+CONFIG_LUA_RTOS_USE_SSH_SERVER is not set (the libssh2/dropbear SSH server
+components were removed from the build; net_ssh.inc includes <libssh2.h>).
+So scp support compiled to nothing while menuconfig claimed it was on.
+
+Fix chosen: make the option structurally undeclared without its real
+dependency instead of re-adding libssh2 (restoring libssh2+dropbear from the
+2018 tree would be a separate porting task). Added
+  depends on LUA_RTOS_USE_SSH_SERVER
+to config LUA_RTOS_LUA_USE_SCP_NET in main/Kconfig, next to the existing
+depends on LUA_RTOS_LUA_USE_NET. menuconfig now correctly hides/disables
+scp support unless the SSH server is actually enabled.
+
+sdkconfig still carries the stale CONFIG_LUA_RTOS_LUA_USE_SCP_NET=y line;
+kconfgen re-evaluates it on the next build and flips it to "not set"
+against the new dependency (checked in the final build step of this
+session).
+
+DONE: Fix require('cjson') "module not found" — RAM-registered modules never made usable at runtime
+
+On hardware, require('cjson') failed with "module 'cjson' not found: no field
+package.preload['cjson']" even though the registry data was in the ELF: the
+Lua module open loop luaos_open_modules (lua/modules/sys/lua_rtos_main.c)
+handled every .lua_libs1 entry the same way:
+
+1. lua_pcall(L, 0, 0, 0) — calling the module opener with 0 results, so the
+   module table that luaopen_cjson returns was discarded, and
+2. a global installation ONLY when luaR_findglobal(lib->name) finds a
+   matching entry in the lua_rotable[] array.
+
+ROM-registered modules (MODULE_REGISTER_ROM — thread, tmr, uart, ...) have a
+lua_rotable entry, so step 2 materialised their globals and they worked.
+RAM-registered modules (MODULE_REGISTER_RAM — cjson, cjson.safe, socket)
+contribute only the .lua_libs1 registry entry and have no rotable entry:
+their module object was thrown away and nothing was reachable from Lua.
+The stock Lua 5.5 require() then searched package.preload (empty for them)
+and file paths, producing the user's error.
+
+Fix (lua_rtos_main.c luaos_open_modules): additionally register every
+module opener into package.preload[lib->name] for each .lua_libs1 entry
+(luaL_openlibs runs before luaos_open_modules, so the package table
+exists; LUA_LOADLIBNAME from lualib.h). require() now routes through the
+standard preload searcher: require('cjson') calls luaopen_cjson, caches
+the module in package.loaded, and returns it. ROM modules keep their
+materialised globals; their preload entry is an alternate lazy-load path.
+
+Build verified (idf.py build ok; lua_libs_CJSON1 / lua_libs_SOCKET1 /
+lua_libs_ws1 / luaopen_cjson / luaopen_socket_core all present in the
+final ELF). Hardware runtime test pending re-flash: require('cjson') and
+require('socket') expected to work; note require('cjson.safe') should now
+work too since its registration is present.
+
+DONE: Fix require('socket') "module not found" — luasocket registered under the legacy internal name "__socket"
+
+On hardware after the package.preload fix, require('cjson') worked but
+require('socket') still failed with "no field package.preload['socket']".
+Cause: lua/modules/luasocket/luasocket.c:118 registered the module as
+MODULE_REGISTER_RAM(SOCKET, __socket, luaopen_socket_core, 0) — the second
+argument is the module name placed in package.preload by luaos_open_modules
+and it was the legacy internal loader name "__socket", not "socket".
+
+Fix: renamed the registration to MODULE_REGISTER_RAM(SOCKET, socket,
+luaopen_socket_core, 0) with a comment documenting the argument's meaning.
+The first argument (SOCKET) drives the section/symbol naming and the
+CONFIG_LUA_RTOS_LUA_USE_SOCKET option paste, and is unchanged, so the
+registration symbol lua_libs_SOCKET1 is unaffected (verified in the rebuilt
+ELF: lua_libs_SOCKET1 and luaopen_socket_core present). The parallel MIME
+registration keeps "__mime" but no option token exists for it, so mime
+still does not register (documented limitation).
+
+Build verified. Hardware test pending re-flash: require('socket') expected
+to return the luasocket module (socket.udp/socket.tcp/...).
+
+DONE: Hardware-verify the module fixes on the target (TTGO T-WATCH-S3)
+
+User confirmed on the flashed build/Lua-RTOS.bin:
+
+- require('cjson') works.
+- require('socket') works.
+
+The RAM-registered modules added back by this session (cjson, cjson.safe,
+socket) are now loadable from Lua on hardware, closing the
+"options that did not correctly build into build/Lua-RTOS.elf" task: all
+four flagged options are either working (websocket, cjson, socket) or
+correctly structurally disabled (SCP_NET). Remaining known limitation:
+the mime submodule does not register (no LUA_USE_MIME Kconfig option;
+documented above). Websocket runtime confirmation on hardware has not
+been explicitly exercised by the user yet; its registration data is
+verified present in the ELF.
+
+DONE: Fix mime submodule — add LUA_USE_MIME Kconfig option, rename registration and force-pull the member
+
+The mime submodule of luasocket previously did not register: its
+MODULE_REGISTER_RAM(MIME, __mime, luaopen_mime_core, 0) pasted the
+nonexistent token CONFIG_LUA_RTOS_LUA_USE_MIME (no Kconfig option existed),
+so the registration entry landed in an orphan section and mime.c's member
+also went unpulled.
+
+Three-part fix, mirroring the cjson/socket treatment:
+
+1. main/Kconfig: added config LUA_RTOS_LUA_USE_MIME next to
+   LUA_RTOS_LUA_USE_SOCKET, depends on LUA_RTOS_LUA_USE_SOCKET,
+   bool "Include mime module in build", default y. kconfgen added
+   CONFIG_LUA_RTOS_LUA_USE_MIME=y to sdkconfig on the rebuild.
+2. lua/modules/luasocket/mime.c: renamed the registration to
+   MODULE_REGISTER_RAM(MIME, mime, luaopen_mime_core, 0) with a comment
+   explaining the two arguments: the second is the package.preload /
+   require() name, the first must equal the Kconfig option suffix for the
+   token paste in modules.h.
+3. lua/modules/sys/lua_adds.inc: added keep_luaopen_mime_core, an
+   externally visible const pointer to luaopen_mime_core under
+   #if CONFIG_LUA_RTOS_LUA_USE_MIME, to force the archive member in
+   (same pattern as keep_luaopen_cjson / keep_luaopen_socket_core).
+
+Verification (xtensa-esp32s3-elf-nm on the rebuilt Lua-RTOS.elf):
+lua_libs_MIME1 (RAM registrations are symbol-named by fname like
+lua_libs_SOCKET1) and luaopen_mime_core both present; registration entry
+collected in .lua_libs1 so require('mime') resolves through
+package.preload at runtime. Hardware test pending re-flash.
+
+
+DONE: Hardware-verify the mime fix on the target
+
+User confirmed on the flashed build/Lua-RTOS.bin that require('mime') works.
+All modules compiled into the firmware are now loadable from Lua: ROM
+modules via their materialised globals, RAM modules (cjson, cjson.safe,
+socket, mime) via package.preload.

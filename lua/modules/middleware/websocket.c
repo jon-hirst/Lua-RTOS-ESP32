@@ -308,6 +308,13 @@ LUALIB_API int luaopen_ws(lua_State *L) {
     LNEWLIB(L, ws);
 }
 
-MODULE_REGISTER_ROM(WS, ws, lws_map, luaopen_ws, 1);
+/* The first argument of MODULE_REGISTER_ROM is used to derive the
+ * CONFIG_LUA_RTOS_LUA_USE_<fname> token that names the module registration
+ * section, so it must match the Kconfig option suffix exactly. The option
+ * is LUA_RTOS_LUA_USE_WEBSOCKET, not LUA_RTOS_LUA_USE_WS: passing WS made
+ * the registration symbols land in orphan sections
+ * (".lua_libsCONFIG_LUA_RTOS_LUA_USE_WS") that no linker script collects,
+ * leaving the module compiled but never registered. */
+MODULE_REGISTER_ROM(WEBSOCKET, ws, lws_map, luaopen_ws, 1);
 
 #endif /* CONFIG_LUA_RTOS_LUA_USE_WEBSOCKET */

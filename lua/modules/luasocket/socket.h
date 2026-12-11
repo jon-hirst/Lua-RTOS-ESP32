@@ -36,6 +36,11 @@
 \*=========================================================================*/
 #include "timeout.h"
 
+/* ESP-IDF/lwIP port shims: gai_strerror/hstrerror/EAI_* fallbacks and the
+ * EAI_* code declarations live here so every luasocket source file that
+ * includes socket.h (directly or via inet.h, udp.h, ...) gets them. */
+#include "compat.h"
+
 /* we are lazy... */
 typedef struct sockaddr SA;
 

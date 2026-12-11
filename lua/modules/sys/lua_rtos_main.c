@@ -204,6 +204,23 @@ void luaos_open_modules (lua_State *L) {
             lua_pop(L, 1);
         }
 
+        /* Register the opener in package.preload so the stock require()
+         * can load the module. RAM-registered modules (cjson, socket, ...)
+         * contribute no lua_rotable[] entry, so their luaopen_ result was
+         * discarded above and require() failed with "module 'X' not
+         * found". ROM-registered modules additionally get the materialised
+         * global below. */
+        lua_getglobal(L, LUA_LOADLIBNAME);
+        if (lua_istable(L, -1)) {
+            lua_getfield(L, -1, "preload");
+            if (lua_istable(L, -1)) {
+                lua_pushcfunction(L, lib->func);
+                lua_setfield(L, -2, lib->name);
+            }
+            lua_pop(L, 1);      /* preload table */
+        }
+        lua_pop(L, 1);          /* package table */
+
         /* Find the matching rotable in lua_rotable[] and push it as a
          * regular Lua table so it is accessible as _G[lib->name]. */
         const TValue *tv = luaR_findglobal(lib->name);

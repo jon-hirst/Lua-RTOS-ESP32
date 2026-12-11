@@ -1,0 +1,73 @@
+/*
+ * Copyright (C) 2015 - 2020, IBEROXARXA SERVICIOS INTEGRALES, S.L.
+ * Copyright (C) 2015 - 2020, Jaume Olivé Petrus (jolive@whitecatboard.org)
+ *
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ *     * Redistributions of source code must retain the above copyright
+ *       notice, this list of conditions and the following disclaimer.
+ *     * Redistributions in binary form must reproduce the above copyright
+ *       notice, this list of conditions and the following disclaimer in the
+ *       documentation and/or other materials provided with the distribution.
+ *     * Neither the name of the <organization> nor the
+ *       names of its contributors may be used to endorse or promote products
+ *       derived from this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL <COPYRIGHT HOLDER> BE LIABLE FOR ANY
+ * DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+ * (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ * ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+ * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ *
+ * Lua RTOS gethostbyaddr / hstrerror implementations
+ *
+ */
+
+/*
+ * IMPORTANT NOTICE:
+ *
+ * In Lua RTOS the gethostbyaddr function implementation is empty, and is
+ * provided only to allow the build of some Lua RTOS parts, such as the luasocket
+ * module. We must found a method to do a reverse DNS query in LWIP to implement
+ * this function.
+ *
+ */
+
+#include <string.h>
+#include <netdb.h>
+
+extern int h_errno;
+
+struct hostent *gethostbyaddr(const void *addr, socklen_t len, int type) {
+	h_errno = HOST_NOT_FOUND;
+
+	return NULL;
+}
+
+/*
+ * lwIP provides the resolver error codes (HOST_NOT_FOUND et al) but not
+ * hstrerror(); luasocket's usocket.c uses it, so provide it here with the
+ * standard descriptions.
+ */
+const char *hstrerror(int herr) {
+	switch (herr) {
+	case HOST_NOT_FOUND:
+		return "Unknown host";
+	case NO_DATA:
+		return "No address associated with name";
+	case NO_RECOVERY:
+		return "Unknown server error";
+	case TRY_AGAIN:
+		return "Host name lookup failure";
+	default:
+		return "Unknown resolver error";
+	}
+}

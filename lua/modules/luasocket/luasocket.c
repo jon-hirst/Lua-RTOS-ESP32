@@ -115,4 +115,6 @@ LUASOCKET_API int luaopen_socket_core(lua_State *L) {
     return 1;
 }
 
-MODULE_REGISTER_RAM(SOCKET, __socket, luaopen_socket_core, 0);
+/* The second argument is the module name registered in package.preload and
+ * used with require(): "socket", not the legacy internal name "__socket". */
+MODULE_REGISTER_RAM(SOCKET, socket, luaopen_socket_core, 0);
