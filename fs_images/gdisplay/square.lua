@@ -14,6 +14,8 @@ local BORDER = 2   -- border width in pixels
 -- Initialise the display (only if not already initialised)
 if gdisplay.gettype() < 0 then
   gdisplay.init(gdisplay.ST7789, gdisplay.PORTRAIT)
+  gdisplay.on()
+  gdisplay.clear(gdisplay.YELLOW)
   if gdisplay.gettype() < 0 then
     print("LCD not initialized")
     return
@@ -29,11 +31,11 @@ local size = (W * 20) // 100
 local x = (W - size) // 2
 local y = (H - size) // 2
 
--- Draw the border: four 2-pixel-wide red edges
-gdisplay.rect(x, y, size, BORDER, gdisplay.RED, gdisplay.RED)                     -- top
-gdisplay.rect(x, y + size - BORDER, size, BORDER, gdisplay.RED, gdisplay.RED)     -- bottom
-gdisplay.rect(x, y + BORDER, BORDER, size - 2 * BORDER, gdisplay.RED, gdisplay.RED)               -- left
-gdisplay.rect(x + size - BORDER, y + BORDER, BORDER, size - 2 * BORDER, gdisplay.RED, gdisplay.RED) -- right
+-- Draw the border: four 2-pixel-wide blue edges
+gdisplay.rect(x, y, size, BORDER, gdisplay.BLUE, gdisplay.BLUE)                     -- top
+gdisplay.rect(x, y + size - BORDER, size, BORDER, gdisplay.BLUE, gdisplay.BLUE)     -- bottom
+gdisplay.rect(x, y + BORDER, BORDER, size - 2 * BORDER, gdisplay.BLUE, gdisplay.BLUE)               -- left
+gdisplay.rect(x + size - BORDER, y + BORDER, BORDER, size - 2 * BORDER, gdisplay.BLUE, gdisplay.BLUE) -- right
 
 -- Fill the centre red
 gdisplay.rect(x + BORDER, y + BORDER, size - 2 * BORDER, size - 2 * BORDER, gdisplay.RED, gdisplay.RED)
