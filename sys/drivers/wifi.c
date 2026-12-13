@@ -53,6 +53,7 @@
 #include "esp_wifi.h"
 #include "esp_system.h"
 #include "esp_event.h"
+#include <sys/twdt.h>
 #include "esp_phy_init.h"
 
 #include "rom/rtc.h"
@@ -397,7 +398,12 @@ driver_error_t *wifi_scan(uint16_t *count, wifi_ap_record_t **list) {
     if ((error = wifi_check_error(esp_wifi_scan_start(&conf, true)))) return error;
 
     // Wait for scan end
+    // A full-channel scan can take up to a few seconds and may exceed the
+    // TWDT timeout, so hold the Lua task's TWDT subscription for the duration
+    // of the wait (see sys/twdt.h).
+    bool wdt_held = twdt_hold();
     EventBits_t uxBits = xEventGroupWaitBits(netEvent, evWIFI_SCAN_END, pdTRUE, pdFALSE, portMAX_DELAY);
+    twdt_resume(wdt_held);
     if (uxBits & (evWIFI_SCAN_END)) {
         // Get count of found AP
         if ((error = wifi_check_error(esp_wifi_scan_get_ap_num(count)))) return error;
@@ -695,7 +701,15 @@ driver_error_t *wifi_start(uint8_t async) {
         } else {
             status_set(STATUS_WIFI_STARTED, 0x00000000);
             if (!async) {
+                // The Lua task holds a TWDT subscription during each REPL docall, and its
+                // only feed point is the VM instruction hook (vm_hook), which cannot fire
+                // while this task is blocked here in C. A failed association takes more
+                // than the 5 s watchdog timeout (4 disconnect events to exhaust
+                // WIFI_CONNECT_RETRIES), so hold the TWDT for the duration of the
+                // blocking wait and resume as soon as it completes (see sys/twdt.h).
+                bool wdt_held = twdt_hold();
                 EventBits_t uxBits = xEventGroupWaitBits(netEvent, evWIFI_CONNECTED | evWIFI_CANT_CONNECT, pdTRUE, pdFALSE, portMAX_DELAY);
+                twdt_resume(wdt_held);
                 if (uxBits & (evWIFI_CONNECTED)) {
                     if (!async) {
                         status_set(0x00000000, STATUS_WIFI_SYNC);

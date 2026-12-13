@@ -2673,3 +2673,71 @@ User confirmed on the flashed build/Lua-RTOS.bin that require('mime') works.
 All modules compiled into the firmware are now loadable from Lua: ROM
 modules via their materialised globals, RAM modules (cjson, cjson.safe,
 socket, mime) via package.preload.
+
+DONE: Feed the task watchdog during the synchronous WiFi connect wait
+
+net.wf.start(false) (wifi_start with async=0) blocks the Lua task inside
+xEventGroupWaitBits(..., portMAX_DELAY) at sys/drivers/wifi.c:707. The Lua
+task is subscribed to the TWDT for the duration of each REPL docall
+(lua_rtos_main.c:283,286) and its only feed point is vm_hook, a Lua count
+hook that fires every 50,000 VM instructions. While the task is blocked in
+C the hook never fires, so a failed association (the STA retry path needs
+4 disconnect events, i.e. about 5+ seconds: wifi.c:159, wifi.h
+WIFI_CONNECT_RETRIES=2) exceeds the 5 s CONFIG_ESP_TASK_WDT_TIMEOUT_S and
+CONFIG_ESP_TASK_WDT_PANIC=y panics the system. The panic backtrace shows
+IDLE0 (esp_pm_impl_waiti) because the Lua task is descheduled by then.
+
+Fix: created sys/sys/twdt.h with twdt_hold()/twdt_resume() helpers —
+twdt_hold unsubscribes the current task from the TWDT only if it is
+subscribed (esp_task_wdt_status(NULL) == ESP_OK) and returns whether it
+was, twdt_resume re-subscribes. The status guard makes them no-ops for
+Lua thread tasks and driver-internal tasks, so a call from such a task can
+never esp_task_wdt_add an unfed subscription. Applied to:
+- sys/drivers/wifi.c: the sync connect wait (wifi_start async=0) and the
+  net.wf.scan() scan-end wait (wifi_scan).
+
+DONE: Scan the other Lua-facing drivers for C-level blocking waits that can exceed the TWDT timeout and fix them the same way
+
+Scanned every portMAX_DELAY wait and every timed C call reachable from the
+Lua task. Internal driver-task waits (uart deferred queue, timer, sensor,
+encoder, pio/pioTask, MCP23S17, pcf8563, pca9xxx, bma423, stepper notify,
+stepper.c:311, bluetooth.c:118, gatt client/server event queues) run on
+tasks that are not TWDT-subscribed, so they are unaffected.
+
+Fixed (same twdt_hold/twdt_resume pattern, sys/sys/twdt.h):
+- lua/modules/hw/uart.c luart_read: uart:read with the default unlimited
+  timeout blocked for ever.
+- lua/modules/hw/can.c lcan_recv and lcan_dump: can:receive /
+  can:dump with the default unlimited timeout.
+- lua/modules/sys/event.c levent_wait, levent_disable, levent_done:
+  event:wait() and the broadcast "wait for all listener threads" loops
+  can block for ever.
+
+Central fixes in the sleep implementations (sleep/usleep are the most
+common blocking calls of all, reached via tmr.sleep/sleepms/sleepus,
+thread.sleep/sleepms/sleepus and any C code that sleeps):
+- idf-replacements/newlib/time.c usleep(): the previous code issued ONE
+  vTaskDelay for the whole duration, so any delay over 5 s (e.g.
+  tmr.sleep(10)) starved the Lua task's TWDT subscription. Long delays
+  are now sliced into chunks of CONFIG_ESP_TASK_WDT_TIMEOUT_S/2 with
+  esp_task_wdt_reset() between chunks for the subscribed task; timing
+  accuracy and FreeRTOS scheduling semantics are unchanged.
+- lua/modules/sys/tmr.c: ltmr_delay and ltmr_delay_ms now route their
+  delay through usleep() so they inherit the same slicing; ltmr_delay_us
+  keeps the cycle-precise busy-wait but feeds the TWDT every half
+  TWDT-timeout of wall time via esp_task_wdt_reset().
+
+Not fixed (lower priority, left as-is): net_http.c transfers on a slow
+network can exceed the timeout (HTTP has its own connect/send timeouts,
+CONFIG-dependent); bluetooth.c setup/event waits are bounded in practice
+by the BLE stack (< 5 s); lua/modules/hw/i2s.c i2s_channel_write with
+huge buffers; middleware blocking waits. Worth a follow-up review if any
+of them panics like the WiFi case did.
+
+DONE: Build and flash, then verify on hardware that net.wf.setup + net.wf.start(false) returns CANT_CONNECT cleanly instead of panicking
+
+Also verify from the REPL after flashing: tmr.sleep(10), can:receive and
+uart:read with an unlimited timeout no longer trigger a TWDT panic, and a
+stuck pure-Lua loop (while true do end) still terminates via the
+execution timeout.
+

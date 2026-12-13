@@ -61,6 +61,7 @@
 #include <drivers/gpio.h>
 #include <drivers/cpu.h>
 #include <drivers/uart.h>
+#include <sys/twdt.h>
 
 extern struct uart uart[NUART];
 
@@ -271,10 +272,17 @@ static int luart_read( lua_State* L ) {
         timeout = portMAX_DELAY;
     }
 
+    // A read with the default unlimited timeout can block for ever. The Lua
+    // task's TWDT subscription can only be fed from vm_hook, which cannot fire
+    // while this task is blocked in C, so hold the TWDT for the duration of
+    // the read (see sys/twdt.h).
+    bool held = twdt_hold();
+
     // Read ...
     if (strcmp("*l", format) == 0) {
         char *str = (char *)malloc(sizeof(char) * LUAL_BUFFERSIZE);
         if (NULL == str) {
+            twdt_resume(held);
             return luaL_error(L, "could not allocate memory to read *l");
         }
 
@@ -286,10 +294,12 @@ static int luart_read( lua_State* L ) {
         }
 
         free(str);
+        twdt_resume(held);
         return 1;
     } else if (strcmp("*el", format) == 0) {
         char *str = (char *)malloc(sizeof(char) * LUAL_BUFFERSIZE);
         if (NULL == str) {
+            twdt_resume(held);
             return luaL_error(L, "could not allocate memory to read *el");
         }
 
@@ -301,6 +311,7 @@ static int luart_read( lua_State* L ) {
         }
 
         free(str);
+        twdt_resume(held);
         return 1;
     } else if (strcmp("*c", format) == 0) {
         res = uart_read(id, (char *)&c, timeout);
@@ -309,14 +320,13 @@ static int luart_read( lua_State* L ) {
         } else {
             lua_pushnil(L);
         }
-        
+
+        twdt_resume(held);
         return 1;
     } else {
+        twdt_resume(held);
         return luaL_error(L, "invalid format");
     }
-    
-    
-    return 0;
 }
 
 static int luart_consume( lua_State* L ) {

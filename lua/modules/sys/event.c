@@ -60,6 +60,7 @@
 #include <string.h>
 
 #include <sys/driver.h>
+#include <sys/twdt.h>
 
 #include <pthread.h>
 
@@ -273,6 +274,11 @@ static int levent_disable( lua_State* L ) {
     mtx_unlock(&udata->mtx);
 
     // Wait for the termination of all threads
+    // This wait can block for ever if a listener thread never finishes. The
+    // Lua task's TWDT subscription can only be fed from vm_hook, which cannot
+    // fire while this task is blocked in C, so hold the TWDT for the
+    // duration of the wait (see sys/twdt.h).
+    bool wdt_held = twdt_hold();
     uint8_t d;
     while (has_pending_events(udata)) {
         xQueueReceive(udata->q, &d, portMAX_DELAY);
@@ -281,6 +287,7 @@ static int levent_disable( lua_State* L ) {
         udata->pending--;
         mtx_unlock(&udata->mtx);
     }
+    twdt_resume(wdt_held);
 
     return 0;
 }
@@ -305,8 +312,14 @@ static int levent_wait( lua_State* L ) {
     get_listener(L, udata, &clistener);
 
     // Wait for broadcast
+    // A wait can block for ever until the event is broadcast. The Lua task's
+    // TWDT subscription can only be fed from vm_hook, which cannot fire while
+    // this task is blocked in C, so hold the TWDT for the duration of the
+    // wait (see sys/twdt.h).
+    bool wdt_held = twdt_hold();
     uint8_t d = 0;
     xQueueReceive(clistener->q, &d, portMAX_DELAY);
+    twdt_resume(wdt_held);
 
     lua_pushboolean(L, (d == 0));
 
@@ -408,6 +421,11 @@ static int levent_broadcast( lua_State* L ) {
 
     if (wait) {
         // If broadcast with waiting, wait for the termination of all threads
+        // This wait can block for ever if a listener thread never finishes.
+        // The Lua task's TWDT subscription can only be fed from vm_hook,
+        // which cannot fire while this task is blocked in C, so hold the
+        // TWDT for the duration of the wait (see sys/twdt.h).
+        bool wdt_held = twdt_hold();
         uint8_t d;
         while (has_pending_events(udata)) {
             xQueueReceive(udata->q, &d, portMAX_DELAY);
@@ -416,6 +434,7 @@ static int levent_broadcast( lua_State* L ) {
             udata->pending--;
             mtx_unlock(&udata->mtx);
         }
+        twdt_resume(wdt_held);
     }
 
     lua_pushboolean(L, 1);

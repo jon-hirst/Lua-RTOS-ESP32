@@ -58,6 +58,7 @@
 
 #include <drivers/can.h>
 #include <drivers/cpu.h>
+#include <sys/twdt.h>
 
 #include <signal.h>
 #include <inttypes.h>
@@ -137,9 +138,18 @@ static int lcan_recv(lua_State* L) {
         timeout = portMAX_DELAY;
     }
 
+    // A receive with the default unlimited timeout can block for ever. The Lua
+    // task's TWDT subscription can only be fed from vm_hook, which cannot fire
+    // while this task is blocked in C, so hold the TWDT for the duration of
+    // the wait (see sys/twdt.h).
+    bool can_wdt_held = twdt_hold();
+
     if ((error = can_rx(id, &msg_id, &msg_id_type, data, &len, timeout))) {
+        twdt_resume(can_wdt_held);
         return luaL_driver_error(L, error);
     }
+
+    twdt_resume(can_wdt_held);
 
     lua_pushinteger(L, msg_id);
     lua_pushinteger(L, msg_id_type);
@@ -165,8 +175,15 @@ static int lcan_dump(lua_State* L) {
     dump_stop = 0;
     signal(SIGINT, ldump_stop);
 
+    // The receive loop can block for ever waiting for a message. The Lua
+    // task's TWDT subscription can only be fed from vm_hook, which cannot
+    // fire while this task is blocked in C, so hold the TWDT for the
+    // duration of the loop (see sys/twdt.h).
+    bool can_wdt_held = twdt_hold();
+
     while (!dump_stop) {
         if ((error = can_rx(id, &msg_id, &msg_id_type, data, &len, portMAX_DELAY))) {
+                twdt_resume(can_wdt_held);
                 return luaL_driver_error(L, error);
         }
 
@@ -182,6 +199,8 @@ static int lcan_dump(lua_State* L) {
 
         printf("\r\n");
     }
+
+    twdt_resume(can_wdt_held);
 
     return 0;
 }

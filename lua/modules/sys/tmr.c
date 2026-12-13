@@ -64,6 +64,7 @@
 #include <unistd.h>
 
 #include <sys/delay.h>
+#include <sys/twdt.h>
 
 #include <drivers/timer.h>
 #include <drivers/cpu.h>
@@ -120,10 +121,10 @@ static void callback_sw_func(TimerHandle_t xTimer) {
 static int ltmr_delay( lua_State* L ) {
     unsigned int period = luaL_checkinteger( L, 1 );
 
-    /* Use vTaskDelay so the scheduler can run and the idle task feeds the
-     * watchdog.  Busy-waiting with delay() starves the idle task and triggers
-     * the Task Watchdog Timer after ~5 s. */
-    vTaskDelay(pdMS_TO_TICKS(period * 1000));
+    /* Use usleep (vTaskDelay sliced, TWDT-fed) so the scheduler can run and a
+     * task subscribed to the TWDT is fed during delays longer than the
+     * watchdog timeout (see idf-replacements/newlib/time.c). */
+    usleep(period * 1000000UL);
 
     return 0;
 }
@@ -132,7 +133,7 @@ static int ltmr_delay_ms( lua_State* L ) {
     unsigned int period = luaL_checkinteger( L, 1 );
 
     /* Same rationale as ltmr_delay above. */
-    vTaskDelay(pdMS_TO_TICKS(period));
+    usleep(period * 1000UL);
 
     return 0;
 }
@@ -148,11 +149,30 @@ static int ltmr_delay_us( lua_State* L ) {
     // to return function
     int64_t cycles = ((int64_t)(CPU_HZ / 1000000L) * period) - 47;
 
+    // A busy-wait cannot return control to the VM, so the vm_hook feed point
+    // never fires while it runs. Feed the task watchdog here every half of
+    // the TWDT timeout so a long tmr.delay() cannot trip the watchdog; tasks
+    // not subscribed to the TWDT are unaffected (see sys/twdt.h).
+    const int64_t wdt_slice_cycles = ((int64_t)(CPU_HZ / 1000000L) * ((int64_t)CONFIG_ESP_TASK_WDT_TIMEOUT_S * 1000000L / 2));
+
+    int64_t elapsed = 0;
+    int64_t wdt_elapsed = 0;
     unsigned int now = start;
     while (cycles > 0) {
         start = now;
         now = xthal_get_ccount();
-        cycles -= ((now >= start)?(now - start):(now + 0xffffffff - start));
+        int64_t delta = (now >= start)?(now - start):(now + 0xffffffff - start);
+        cycles -= delta;
+        elapsed += delta;
+        wdt_elapsed += delta;
+
+        if (wdt_elapsed >= wdt_slice_cycles) {
+            if (esp_task_wdt_status(NULL) == ESP_OK) {
+                esp_task_wdt_reset();
+            }
+            wdt_elapsed = 0;
+        }
+        (void)elapsed;
     }
 
     return 0;

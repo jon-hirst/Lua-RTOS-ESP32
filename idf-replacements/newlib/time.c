@@ -28,6 +28,8 @@
 
 #include "esp_time_impl.h"
 
+#include "esp_task_wdt.h"
+
 #include "sdkconfig.h"
 
 #if !CONFIG_ESP_TIME_FUNCS_USE_NONE
@@ -208,11 +210,27 @@ int usleep(useconds_t us)
            actually slept. Adding `us_per_tick - 1` prevents ever passing 0 to
            vTaskDelay().
         */
+        /* Delays longer than the task watchdog timeout are sliced into chunks
+         * of half of CONFIG_ESP_TASK_WDT_TIMEOUT_S and the current task (if
+         * subscribed to the TWDT, i.e. the Lua interpreter task) is fed
+         * between chunks: its only other feed point, the VM instruction hook,
+         * cannot fire while the task is delayed. Tasks not subscribed to the
+         * TWDT are unaffected, and a task subscribed but stuck elsewhere
+         * (outside usleep) is still caught by the watchdog.
+         */
+        const uint64_t slice_us = (uint64_t) CONFIG_ESP_TASK_WDT_TIMEOUT_S * 1000000ULL / 2;
         uint64_t now_us = esp_time_impl_get_time();
         uint64_t target_us = now_us + us;
         do {
-            vTaskDelay((((target_us - now_us) + us_per_tick - 1) / us_per_tick));
+            uint64_t chunk_us = target_us - now_us;
+            if (chunk_us > slice_us) {
+                chunk_us = slice_us;
+            }
+            vTaskDelay(((chunk_us + us_per_tick - 1) / us_per_tick));
             now_us = esp_time_impl_get_time();
+            if (esp_task_wdt_status(NULL) == ESP_OK) {
+                esp_task_wdt_reset();
+            }
             /* It is possible that the time left until the target time is less
              * than a tick period. However, we let usleep() to sleep for an
              * entire tick period. This, could result in usleep() sleeping for
