@@ -14,12 +14,16 @@
 	void LuaLock(lua_State *L);
 	void LuaUnlock(lua_State *L);
 
+	#undef  lua_lock
 	#define lua_lock(L)          LuaLock(L)
+	#undef  lua_unlock
 	#define lua_unlock(L)        LuaUnlock(L)
 	#define luai_threadyield(L) {lua_unlock(L); lua_lock(L);}
 #else
+	#undef  lua_lock
 	#define lua_lock(L)
-	#define lua_unlock(L)        
+	#undef  lua_unlock
+	#define lua_unlock(L)
 	#define luai_threadyield(L) 
 #endif
 

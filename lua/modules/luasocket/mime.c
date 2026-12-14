@@ -691,6 +691,7 @@ static size_t dot(int c, size_t state, luaL_Buffer *buffer)
         case '.':
             if (state == 2)
                 luaL_addchar(buffer, '.');
+            return 0;
         default:
             return 0;
     }
@@ -720,8 +721,6 @@ static int mime_global_dot(lua_State *L)
     lua_pushnumber(L, (lua_Number) state);
     return 2;
 }
-
-#define CONFIG_LUA_RTOS_LUA_USE_MIME CONFIG_LUA_RTOS_LUA_USE_SOCKET
 
 /* The second argument is the module name registered in package.preload and
  * used with require(): "mime", not the legacy internal name "__mime". The

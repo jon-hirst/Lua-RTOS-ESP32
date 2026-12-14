@@ -153,21 +153,6 @@ static int dofile (lua_State *L, const char *name) {
     return dochunk(L, luaL_loadfile(L, name));
 }
 
-/* Stubs for rarely-used helpers that lua_adds.inc may reference */
-static int runargs (lua_State *L, char **argv, int n) {
-    (void)L; (void)argv; (void)n;
-    return LUA_OK;
-}
-static void print_usage (const char *badoption) { (void)badoption; }
-static int collectargs (char **argv, int *first) {
-    (void)argv; (void)first;
-    return 0;
-}
-static void createargtable (lua_State *L, char **argv,
-                             int argc, int script) {
-    (void)L; (void)argv; (void)argc; (void)script;
-}
-
 /* --------------------------------------------------------------------------
  * doREPL — forward declaration so luaos_pmain (inside lua_adds.inc) can
  * call it.  When LUA_USE_ROTABLE is set, luaconf_custom.h declares it as

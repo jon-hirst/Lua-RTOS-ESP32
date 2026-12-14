@@ -181,7 +181,6 @@ static int lws_server_gc(lua_State *L) {
 static void cli_on_open(void *handle, int fd, void *user_data) {
     lws_client_t *cli = (lws_client_t *)user_data;
     if (!cli->cbs[WS_CB_OPEN]) return;
-    lua_State *L = luaS_callback_state(cli->cbs[WS_CB_OPEN]);
     luaS_callback_call(cli->cbs[WS_CB_OPEN], 0);
 }
 
@@ -197,7 +196,6 @@ static void cli_on_message(void *handle, const char *payload, size_t len,
 static void cli_on_close(void *handle, int fd, void *user_data) {
     lws_client_t *cli = (lws_client_t *)user_data;
     if (!cli->cbs[WS_CB_CLOSE]) return;
-    lua_State *L = luaS_callback_state(cli->cbs[WS_CB_CLOSE]);
     luaS_callback_call(cli->cbs[WS_CB_CLOSE], 0);
 }
 

@@ -1320,6 +1320,89 @@ IPC task is the caller, it waits forever for a signal it must send itself — a 
   if (task_handler == s_ipc_task_handle[cpu_id]) { func(arg); return ESP_OK; }
   so calls originating from inside the IPC task run the callback directly rather than deadlocking.
 
+DONE: Fix lua_lock/lua_unlock redefinition warnings in builds
+
+shell.c includes lapi.h before luaconf_custom.h, so lapi.h defines lua_lock/lua_unlock
+(first) and luaconf_custom.h then redefines them with plain #defines, producing two
+"redefined" warnings when CONFIG_LUA_RTOS_LUA_USE_LOCKS is set. Added #undef lua_lock
+and #undef lua_unlock before the redefinitions in lua/common/luaconf_custom.h, in both
+the locks-enabled and no-locks branches, matching the #undef-then-#define style used
+by the other macros in that header. lapi.h guards its own definitions with
+#if !defined(lua_lock), so both include orders (custom.h before or after lapi.h)
+produce exactly one definition and no warnings. Not yet verified by rebuilding.
+
+DONE: Fix shift-count-overflow warning in luasocket/auxiliar.c
+
+auxiliar_tostring (lua/modules/luasocket/auxiliar.c:64) computed addr ^= addr >> 32
+inside a runtime guard if (sizeof(addr) > 4). On Xtensa uintptr_t is 32-bit, so the
+shift count 32 equals the type width (undefined behaviour if ever executed) and GCC
+warned -Wshift-count-overflow because its check is compile-time only. Replaced the
+runtime guard with #if UINTPTR_MAX > UINT32_MAX so the 32-bit fold is not compiled
+at all on 32-bit targets; on 64-bit builds the fold still happens. Comment updated
+to match. Not yet verified by rebuilding.
+
+DONE: Fix IN6_IS_ADDR_UNSPECIFIED redefinition warning in luasocket build
+
+usocket.h (lua/modules/luasocket/usocket.h:28) included compat/include/linux/in6.h,
+which defines the twelve IN6_IS_ADDR_*/IN6_ARE_ADDR_* macros. lwip/inet.h (pulled in
+earlier via compat.h → sys/socket.h → lwip/sockets.h) already defines all of them, so
+whichever header was included first triggered a "redefined" warning. Verified that no
+luasocket source uses any IN6_* macro or res_init (the only other thing in6.h
+provides), and that other project users of IN6_* macros (telnet/telnetsrv.c,
+http/httpsrv.c, coap component) obtain them from lwip/glibc headers, not in6.h.
+Removed the #include of compat/include/linux/in6.h from usocket.h.
+compat/include/linux/in6.h left in place, now unused. Not yet verified by rebuilding.
+
+DONE: Fix CONFIG_LUA_RTOS_LUA_USE_MIME redefinition warning in mime.c
+
+mime.c:724 #defined CONFIG_LUA_RTOS_LUA_USE_MIME to CONFIG_LUA_RTOS_LUA_USE_SOCKET —
+a legacy fallback from before the LUA_RTOS_LUA_USE_MIME Kconfig option existed (the
+option lives at main/Kconfig:1947 and depends on SOCKET). sdkconfig.h already defined
+CONFIG_LUA_RTOS_LUA_USE_MIME=1, so the plain #define collided with it and GCC warned.
+Deleted the #define from lua/modules/luasocket/mime.c. Registration pasting is
+unaffected: with or without the define, an enabled module lands in .lua_libs1
+(collected by idf-replacements/esp_system/ld/esp32s3/sections.ld.in:399) and a
+disabled module ends in an orphan section never registered.
+Same pattern exists at lua/modules/lua-cjson/lua_cjson.c:51 (CJSON_SAFE, not a
+Kconfig option, so no warning today) — left as is. Not yet verified by rebuilding.
+
+DONE: Fix implicit-fallthrough warning in luasocket/mime.c dot()
+
+dot() (lua/modules/luasocket/mime.c:683-697) had case '.' falling through to
+default: return 0; — intentional fallthrough that GCC flagged with
+-Wimplicit-fallthrough=. Gave the '.' case its own "return 0;" instead of falling
+into default, so every case returns explicitly. Behaviour unchanged.
+Not yet verified by rebuilding.
+
+DONE: Fix unused-variable L warnings in websocket.c client callbacks
+
+cli_on_open (lua/modules/middleware/websocket.c:184) and cli_on_close (:200) fetched
+luaS_callback_state() into L but never used it: both call luaS_callback_call(cb, 0)
+with no arguments to push, and luaS_callback_call uses the callback's own thread
+(callback->TL, lua/common/sys.c:109-125) internally. Deleted the dead
+lua_State *L = luaS_callback_state(...) lines in cli_on_open and cli_on_close.
+cli_on_message keeps its L (it pushes the payload at :193). No runtime change; other
+zero-arg callers (sys/tmr.c:95,117) already skip the state fetch for the same
+reason. Not yet verified by rebuilding.
+
+DONE: Fix unused-function read_line warning in liolib_adds.inc
+
+liolib_adds.inc:101 defined static int read_line (the stock Lua io:read line
+reader) but nothing used it: liolib_adds.c registers only f_receive, f_send and
+f_attributes from the inc, and lua/src/liolib.c has its own read_line in a separate
+translation unit. The copy was dead code from the pre-5.5 hook. Deleted the unused
+read_line function from liolib_adds.inc. No behaviour change.
+Not yet verified by rebuilding.
+
+DONE: Fix unused-function warnings for argv stubs in lua_rtos_main.c
+
+lua_rtos_main.c:156-169 defined runargs, print_usage, collectargs and createargtable
+as stubs "for rarely-used helpers that lua_adds.inc may reference", but lua_adds.inc
+never referenced any of them (it uses dofile, print_version, doREPL, l_message,
+report). The stubs mimicked stock lua.c argv machinery which has no meaning in the
+RTOS build; src/lua.c keeps its own copies. Deleted the stub block from
+lua/modules/sys/lua_rtos_main.c. No behaviour change. Not yet verified by rebuilding.
+
 TODO: Fix OTA partition table so firmware updates actually work
 
 partitions.csv has only a single factory partition — no ota_0/ota_1 slots. net_ota() in
