@@ -2843,3 +2843,176 @@ uart:read with an unlimited timeout no longer trigger a TWDT panic, and a
 stuck pure-Lua loop (while true do end) still terminates via the
 execution timeout.
 
+DONE: Search the whole project and compile a design-flaw inventory, worst first
+
+Six parallel surveys (Lua VM core, drivers, VFS/filesystems, networking,
+threading/pthread, display/sound/misc) audited the architecture rather than
+individual bugs. ~45 design flaws catalogued, ranked worst first. The top
+findings: (1) the Lua VM has no thread-ownership model — protocol-server tasks
+call lua_pcall via luaS_callback_call with no VM lock (mutual exclusion absent),
+while the main tasks take one global recursive mutex across whole lua_pcall, and
+an error thrown from the count hook longjmps past lua_unlock leaving the lock
+permanently corrupted; (2) the OOM hook (__garbage_collector, from __wrap__malloc_r)
+runs luaC_fullgc twice on the Lua heap from arbitrary task contexts with no VM
+lock and while the Lua heap (SPIRAM) is not even what failed; (3) LoRa LMIC node
+deadlocks permanently: LMIC_HAL_INTERRUPTS compiled out, oversized TX payload
+return code ignored, lora_tx blocks forever holding lora_mtx; (4) mount()/umount()
+swallows backend failure and backends free live fds on umount/format; (5) no
+teardown/lifecycle convention in drivers or servers; (6) the NULL/driver_error
+return convention conflates no-error, no-data, and success; (7) OOM during Lua
+stack growth is reported as "stack overflow" and the constraints behind
+LUAI_MAXCCALLS/LUAI_MAXSTACK are untethered from real task-stack/PSRAM limits;
+(8) vm_hook conflates four watchdogs with global shared state; (9) the HTTP
+server's 1KB byte-at-a-time parser substitutes truncation for framing; (10) every
+driver/binding hand-writes error-path cleanup, the generator of most recurring
+PLAN.md bug categories. Full inventory resides in the session report; highest-
+leverage fixes are queued as TODO items below when the user picks one. Full
+inventory also written to design-flaws.md in the project root.
+
+TODO: Design flaw F01 — single-owner VM task with an event queue
+The Lua VM has no thread-ownership model: callbacks from MQTT/telnet/http/CoAP/
+LoRa/websocket/timer/sensor/rc-switch tasks run lua_pcall via luaS_callback_call
+with no VM lock (two threads in one global_State), while where locking exists it
+is one global recursive mutex held across whole pcalls, and an error thrown from
+the count hook longjmps past lua_unlock leaving the lock permanently corrupted
+(Flaw 1, design-flaws.md).
+
+TODO: Design flaw F02 — remove or fix the malloc-failure GC hook
+__wrap__malloc_r/_calloc_r/_realloc_r route every OOM in the image into
+__garbage_collector, which runs luaC_fullgc twice with no VM lock from arbitrary
+tasks, re-enters since GC allocates, and targets the PSRAM Lua heap while the
+failing internal-RAM pool is never the one freed (Flaw 2).
+
+TODO: Design flaw F03 — LoRa LMIC node: restore critical sections and error routing
+LMIC_HAL_INTERRUPTS compiled out removes LMIC's only critical section; ignored
+LMIC_setTxData2 return on oversized payloads makes lora_tx block forever holding
+lora_mtx (permanent driver deadlock); the 1-slot IRQ wakeup queue with two
+producers and ignored send failures can silently drop events (Flaw 3).
+
+TODO: Design flaw F04 — mount/umount error contract and fd lifetime coupling
+mount_backend returns success regardless of backend result and backends never set
+errno; umount ignores backend return and clears mounted unconditionally; umount/
+format free the filesystem while open fds/dirs are still live (no reference
+counting, no "fs busy"); the undocumented "fs registered at /<fsname>" invariant
+is only sometimes held and FAT mounts are broken by the mismatch (Flaw 4).
+
+TODO: Design flaw F05 — teardown/lifecycle contract for drivers and servers
+Drivers are registered but never torn down (permanently held GPIO locks, displays
+not tearable); servers tear down via vTaskDelete of blocked tasks and delete
+queues their ISRs still post into; each future uninit feature must rediscover
+what to release (Flaw 5).
+
+TODO: Design flaw F06 — one error model: NULL must mean one thing
+NULL conflates no-error, no-data and success (net_http_get, net_http_read_response,
+net_lookup); driver_error returns NULL on internal OOM which reads as success at
+557 call sites; no free helper, leaked wrapper structs in driver_lock fast path,
+drivers who malloc msg make ownership undefined; esp_err translators swallow
+unknown codes as success (Flaw 6).
+
+TODO: Design flaw F07 — uniform error-path cleanup convention for drivers and bindings
+No goto-clean/RAII/exception-unwind convention; live instances: stepper_setup
+wedges the global stepper mutex permanently, rmt setup leaks mutex+queue+pins,
+sensor/encoder leave ISRs on freed structs, lmqtt_subscribe leaves mqtt->mtx held,
+levent_create calls free() on GC-managed Lua userdata (Flaw 7).
+
+TODO: Design flaw F08 — split the vm_hook watchdogs apart
+One count hook conflates SIGINT flag, wall-clock timeout, TWDT feeding and forced
+yield with file-static global state: SIGINT consumed by the wrong thread, wall-
+clock timeout counts blocking C calls, TWDT fed only in bytecode so any slow C
+path panics, vTaskDelay holds the VM lock (Flaw 8).
+
+TODO: Design flaw F09 — replace the HTTP server parser with a framing state machine
+1 024-byte buffer with byte-at-a-time recv, strtok_r, truncation as framing
+(request-line desync, bodies read as lines keeping only the last), serial server
+pinned by one dribbling client, unchecked MSG_DONTWAIT writes with Content-Length
+declared, SSL_new failure kills the accept loop permanently, per-request state in
+a Lua global (Flaw 9).
+
+TODO: Design flaw F10 — no unbounded Lua execution inside library-critical contexts
+Paho receive thread runs subscriber Lua under mqttasync_mutex; LMIC event
+callbacks run during µs RX windows; timer daemon blocks in Lua; CoAP/WS tasks run
+Lua inline. Establish the event.c queue+resume-in-own-task pattern as the
+layer-wide rule (Flaw 10).
+
+TODO: Design flaw F11 — real memory-limit reporting and tethered limits
+OOM during stack/CallInfo growth is reported as "stack overflow" (three
+conditions share one label); LUAI_MAXCCALLS=200 untethered from real 40 KB /
+10 KB / 2 KB task stacks; no internal-RAM fallback for the PSRAM-only allocator
+and emergency GC cannot defragment external heap (Flaw 11).
+
+TODO: Design flaw F12 — one mutex primitive with a stated per-function rule
+Four locking primitives, per-driver choice; the generic mtx wrapper's ISR branch
+is a silent no-op (xSemaphoreTakeFromISR fails on a taken semaphore) and misused
+opts create nothing; SPI locking is an implicit external protocol only; RMT
+per-channel mutexes use non-atomic check-then-init (Flaw 12).
+
+TODO: Design flaw F13 — one deferred-callback primitive with owned argument lifetimes
+Six hand-rolled ISR→task queue+task machineries (uart, sensor, timer, encoder,
+gpio_debouncing, rmt); rmt runs TX-done callbacks in ISR with stack-local
+callback_args; encoder/sensor attach ISRs before finishing validation (Flaw 13).
+
+TODO: Design flaw F14 — ownership/lifecycle convention for server handles and threads
+CoAP observe handles never freed; telnet callback destroyed while detached
+connection threads hold it; websocket client_fds[] unlocked and pruned only by
+CLOSE frames; Paho port half-mutates structures on OOM (Flaw 14).
+
+TODO: Design flaw F15 — a timeout policy: no blocking primitive defaults to forever
+portMAX_DELAY while holding driver mutexes (lora, stepper); unbounded DNS/connect
+on the Lua thread; no connect timeout in net_http; serial HTTP server 60 s per
+connection; telnet inactivity timeout fed by CPU time not wall time (Flaw 15).
+
+TODO: Design flaw F16 — sensor properties resolved by string id, not positional index
+Every driver hardcodes unit->properties[0..3]; ids maintained by hand in three
+places; a fourth index packed into interface-flag bits; declared union .type
+never enforced — proven root cause of the bme280/ML8511 wrong-index family
+(Flaw 16).
+
+TODO: Design flaw F17 — unwind-safe gdisplay begin/end (or scope object) with teardown
+Global uint8_t nesting counter conflated with the display lock; ~25 hand-paired
+begin/end sites; no unwind when a Lua frame is abandoned; end() swallows
+unmatched calls; re-init papers over imbalance; no buffer teardown and re-init
+silently ignores chipset changes (Flaw 17).
+
+TODO: Design flaw F18 — pthread emulation: destroy convention, cancellation, generation-counted thread ids
+pthread_cancel is a stub and stop is raw vTaskDelete (VM freeze if the victim
+holds the lock); Lua thread ids are raw recycled heap pointers (stop/suspend the
+wrong, newer thread); cleanup handlers run under thread_mtx; no uniform destroy
+for mutex/cond; TSD broken by design (Flaw 18).
+
+TODO: Design flaw F19 — shared implementation layer for copy-paste driver families
+Three display drivers with byte-identical addr_window; ili9341 aliases st7735
+file-statics (out-of-bounds variant index); eight near-identical CAN timing
+blocks with one wrong constant; net_eth_check_error copied from wifi_check_error
+including its leak (Flaw 19).
+
+TODO: Design flaw F20 — replace newlib --wrap syscall shimming with a real layer
+Only 11 symbols wrapped with -u link-order hacks; path translation and the GC-on-
+OOM allocator routed through every malloc in the image; unsupported libc entry
+points bypass mapping silently (Flaw 20).
+
+TODO: Design flaw F21 — get the global mount mutex off the syscall hot path
+Every open/stat/rename takes the global recursive mutex, and it is held during
+backend operations including LFS format erasing 12 MB sector by sector —
+minutes-long VFS-wide stall, priority inversion, boot watchdog trips (Flaw 21).
+
+TODO: Design flaw F22 — no silent-failure or dead-stub APIs at the driver surface
+i2c_flush/setspeed/start/stop/write_address are #if 0-gutted but return success;
+spi_get_speed echoes its argument; timer re-setup silently no-ops; can_setup
+default accepts any speed as 25 kbit/s; addr_window silently returns;
+pwm auto-assign writes pwm[unit][-1] (Flaw 22).
+
+TODO: Design flaw F23 — no per-call state in file statics without an owner
+bmp.c static palette double-frees; tone_dac re-setup frees the handle Lua still
+holds (UAF); sound whole_duration global retimed by a second buzzer; rc-switch
+single global receiver multiplexed by argument-value call modes (Flaw 23).
+
+TODO: Design flaw F24 — misc architecturally fragile pieces
+portDISABLE_INTERRUPTS as pseudo-critical-section for multi-second ops (and only
+one core); REPL EOF hot busy loop + prompt stack overflow; restart-on-exit leaves
+stale cached lua_State and detached threads on freed states; two competing
+exception mechanisms in the Lua core; FabGL allocation failures corrupt heaps;
+edit.c unchecked undo-list mallocs; NMEA native task over collectible Lua
+userdata; LoRa gateway downlink silently unimplemented; Paho port stack magic and
+sync flash I/O in transport threads + default-unverified TLS; partition subtype/
+LFS block size with no cross-validation; sdisplay/motion unguarded vtables (Flaw 24).
+
