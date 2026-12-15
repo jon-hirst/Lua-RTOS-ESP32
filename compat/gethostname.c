@@ -22,7 +22,10 @@ int gethostname(char *name, size_t len) {
 		return -1;
 	}
 
-	netif = esp_netif_next(NULL);
+	/* Interfaces are only created at boot (WiFi driver init) and never
+	 * removed while the Lua task runs, so iterating the list without the
+	 * TCP/IP lock (esp_netif_next_unsafe) is safe here. */
+	netif = esp_netif_next_unsafe(NULL);
 	while (netif) {
 		if (esp_netif_get_hostname(netif, &hostname) == ESP_OK && hostname && *hostname) {
 			strncpy(name, hostname, len - 1);
@@ -31,7 +34,7 @@ int gethostname(char *name, size_t len) {
 			return 0;
 		}
 
-		netif = esp_netif_next(netif);
+		netif = esp_netif_next_unsafe(netif);
 	}
 
 	// No configured hostname: fall back to the ESP-IDF default

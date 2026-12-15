@@ -1403,6 +1403,25 @@ report). The stubs mimicked stock lua.c argv machinery which has no meaning in t
 RTOS build; src/lua.c keeps its own copies. Deleted the stub block from
 lua/modules/sys/lua_rtos_main.c. No behaviour change. Not yet verified by rebuilding.
 
+DONE: Fix discarded-const warnings in lua-cjson json_enum_option
+
+json_enum_option (lua/modules/lua-cjson/lua_cjson.c:252-253) declared its options
+parameter as const char ** but every table passed to it is const char *const [
+(bool_options at :255, options at :353), triggering -Wdiscarded-qualifiers at :258
+and :356. Changed the parameter to const char *const *options (the standard
+upstream lua-cjson fix), which is also an exact match with luaL_checkoption's
+const char *const lst[] (lauxlib.h:78-79). Behaviour unchanged.
+Not yet verified by rebuilding.
+
+DONE: Fix deprecated esp_netif_next warnings in compat/gethostname.c
+
+gethostname (compat/gethostname.c:25,34) iterated netifs with esp_netif_next(),
+deprecated in ESP-IDF in favour of esp_netif_next_unsafe()/esp_netif_tcpip_exec()
+(esp_netif.h:999-1002). Switched both calls to esp_netif_next_unsafe — allowed
+directly per ESP-IDF's own note because the netif list is created at boot (WiFi
+driver init) and never torn down while the Lua task runs, so iteration is stable.
+Comment added explaining this. Behaviour unchanged. Not yet verified by rebuilding.
+
 TODO: Fix OTA partition table so firmware updates actually work
 
 partitions.csv has only a single factory partition — no ota_0/ota_1 slots. net_ota() in

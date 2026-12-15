@@ -250,7 +250,7 @@ static int json_integer_option(lua_State *l, int optindex, int *setting,
 
 /* Process enumerated arguments for a configuration function */
 static int json_enum_option(lua_State *l, int optindex, int *setting,
-                            const char **options, int bool_true)
+                            const char *const *options, int bool_true)
 {
     static const char *const bool_options[] = { "off", "on", NULL };
 
