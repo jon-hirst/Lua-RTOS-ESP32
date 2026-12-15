@@ -1329,7 +1329,7 @@ and #undef lua_unlock before the redefinitions in lua/common/luaconf_custom.h, i
 the locks-enabled and no-locks branches, matching the #undef-then-#define style used
 by the other macros in that header. lapi.h guards its own definitions with
 #if !defined(lua_lock), so both include orders (custom.h before or after lapi.h)
-produce exactly one definition and no warnings. Not yet verified by rebuilding.
+produce exactly one definition and no warnings. Verified by user's "idf.py build" run: warnings gone.
 
 DONE: Fix shift-count-overflow warning in luasocket/auxiliar.c
 
@@ -1339,7 +1339,7 @@ shift count 32 equals the type width (undefined behaviour if ever executed) and 
 warned -Wshift-count-overflow because its check is compile-time only. Replaced the
 runtime guard with #if UINTPTR_MAX > UINT32_MAX so the 32-bit fold is not compiled
 at all on 32-bit targets; on 64-bit builds the fold still happens. Comment updated
-to match. Not yet verified by rebuilding.
+to match. Verified by user's "idf.py build" run: warnings gone.
 
 DONE: Fix IN6_IS_ADDR_UNSPECIFIED redefinition warning in luasocket build
 
@@ -1351,7 +1351,7 @@ luasocket source uses any IN6_* macro or res_init (the only other thing in6.h
 provides), and that other project users of IN6_* macros (telnet/telnetsrv.c,
 http/httpsrv.c, coap component) obtain them from lwip/glibc headers, not in6.h.
 Removed the #include of compat/include/linux/in6.h from usocket.h.
-compat/include/linux/in6.h left in place, now unused. Not yet verified by rebuilding.
+compat/include/linux/in6.h left in place, now unused. Verified by user's "idf.py build" run: warnings gone.
 
 DONE: Fix CONFIG_LUA_RTOS_LUA_USE_MIME redefinition warning in mime.c
 
@@ -1364,7 +1364,7 @@ unaffected: with or without the define, an enabled module lands in .lua_libs1
 (collected by idf-replacements/esp_system/ld/esp32s3/sections.ld.in:399) and a
 disabled module ends in an orphan section never registered.
 Same pattern exists at lua/modules/lua-cjson/lua_cjson.c:51 (CJSON_SAFE, not a
-Kconfig option, so no warning today) — left as is. Not yet verified by rebuilding.
+Kconfig option, so no warning today) — left as is. Verified by user's "idf.py build" run: warnings gone.
 
 DONE: Fix implicit-fallthrough warning in luasocket/mime.c dot()
 
@@ -1372,7 +1372,7 @@ dot() (lua/modules/luasocket/mime.c:683-697) had case '.' falling through to
 default: return 0; — intentional fallthrough that GCC flagged with
 -Wimplicit-fallthrough=. Gave the '.' case its own "return 0;" instead of falling
 into default, so every case returns explicitly. Behaviour unchanged.
-Not yet verified by rebuilding.
+Verified by user's "idf.py build" run: warnings gone.
 
 DONE: Fix unused-variable L warnings in websocket.c client callbacks
 
@@ -1383,7 +1383,7 @@ with no arguments to push, and luaS_callback_call uses the callback's own thread
 lua_State *L = luaS_callback_state(...) lines in cli_on_open and cli_on_close.
 cli_on_message keeps its L (it pushes the payload at :193). No runtime change; other
 zero-arg callers (sys/tmr.c:95,117) already skip the state fetch for the same
-reason. Not yet verified by rebuilding.
+reason. Verified by user's "idf.py build" run: warnings gone.
 
 DONE: Fix unused-function read_line warning in liolib_adds.inc
 
@@ -1392,7 +1392,7 @@ reader) but nothing used it: liolib_adds.c registers only f_receive, f_send and
 f_attributes from the inc, and lua/src/liolib.c has its own read_line in a separate
 translation unit. The copy was dead code from the pre-5.5 hook. Deleted the unused
 read_line function from liolib_adds.inc. No behaviour change.
-Not yet verified by rebuilding.
+Verified by user's "idf.py build" run: warnings gone.
 
 DONE: Fix unused-function warnings for argv stubs in lua_rtos_main.c
 
@@ -1401,7 +1401,7 @@ as stubs "for rarely-used helpers that lua_adds.inc may reference", but lua_adds
 never referenced any of them (it uses dofile, print_version, doREPL, l_message,
 report). The stubs mimicked stock lua.c argv machinery which has no meaning in the
 RTOS build; src/lua.c keeps its own copies. Deleted the stub block from
-lua/modules/sys/lua_rtos_main.c. No behaviour change. Not yet verified by rebuilding.
+lua/modules/sys/lua_rtos_main.c. No behaviour change. Verified by user's "idf.py build" run: warnings gone.
 
 DONE: Fix discarded-const warnings in lua-cjson json_enum_option
 
@@ -1411,7 +1411,7 @@ parameter as const char ** but every table passed to it is const char *const [
 and :356. Changed the parameter to const char *const *options (the standard
 upstream lua-cjson fix), which is also an exact match with luaL_checkoption's
 const char *const lst[] (lauxlib.h:78-79). Behaviour unchanged.
-Not yet verified by rebuilding.
+Verified by user's "idf.py build" run: warnings gone.
 
 DONE: Fix deprecated esp_netif_next warnings in compat/gethostname.c
 
@@ -1420,7 +1420,7 @@ deprecated in ESP-IDF in favour of esp_netif_next_unsafe()/esp_netif_tcpip_exec(
 (esp_netif.h:999-1002). Switched both calls to esp_netif_next_unsafe — allowed
 directly per ESP-IDF's own note because the netif list is created at boot (WiFi
 driver init) and never torn down while the Lua task runs, so iteration is stable.
-Comment added explaining this. Behaviour unchanged. Not yet verified by rebuilding.
+Comment added explaining this. Behaviour unchanged. Verified by user's "idf.py build" run: warnings gone.
 
 TODO: Fix OTA partition table so firmware updates actually work
 
