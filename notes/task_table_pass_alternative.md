@@ -178,3 +178,45 @@ alternative is the smaller, incremental change that preserves
    lock by the exiting task.
 8. Restart path (`main/main.c`): join/stop threads, `lua_close` under the
    lock, clear the cached global `gL`.
+
+---
+
+## Does F01b fix the known callback-into-Lua faults, site by site?
+
+Short answer: it fixes exactly half of what is wrong with each of those call
+sites — the half where threads execute Lua concurrently — and it requires the
+per-site work from its own rule C to fix the deadlock half.
+
+| Callback site | Corruption (unlocked `lua_pcall`) | Deadlock / liveness | F01b verdict |
+|---|---|---|---|
+| **Paho MQTT receive thread** (`lua/modules/middleware/mqtt.c:428-463`) | Fixed by rule B — msgArrived's Lua call takes the VM lock | **Not fixed by B alone.** msgArrived runs on the library thread under `mqttasync_mutex` (`mqtt/MQTTAsync.c:1962-2161`). If it waits on the VM lock while a Lua task holds the VM lock and blocks on `mqttasync_mutex` (a synchronous subscribe), that is still the ABBA cycle. The fix is rule C's dedicated dispatcher task (copy payload → dispatcher takes only the VM lock) | ✅ with rule C's dispatcher; ❌ if only B is wired up |
+| **Telnet per-connection threads** (`telnet/telnetsrv.c:199-214`) | Fixed by rule B | No foreign lock held across the Lua call, so no new deadlock; a busy session just queues behind the lock (priority-inheritance mutex bounds it) | ✅ mostly |
+| **Two http worker threads, same page** (`http/httpsrv.c:1477,1492`) | Fixed by rule B — the two page executions serialize | A subtle residual: per-request state lives in the Lua global `http_internal_handle` (flaw F09/S12). Two pages with whole-pcall locking serialize fully, so today they'd be *correct-but-serial* — but if one page blocks (net/driver call, the F01b release point), the other page starts and overwrites the global; the first page resumes with the **wrong request handle** and responds to the wrong client | ✅ corruption; ⚠️ per-request-global design bug remains (belongs to F09/F12) |
+| **CoAP dispatch** (`coap/coap_net.c:122` → `lua/modules/middleware/coap.c:203-208`) | Fixed by rule B | Depends on whether the dispatch path holds a CoAP lock into the Lua call — apply rule C (copy, drop, then call); the observe-handle leak is a separate flaw (F14) untouched by F01b | ⚠️ verify-and-apply C |
+| **LoRa EV_TXCOMPLETE** (`lora/node/lmic/lora_lmic.c:206-217`) | Fixed by rule B | Must not be done in place: the callback runs on the LMIC runloop thread; under rule C it needs the payload copy + drop of `lora_mtx` before Lua — and given LMIC's µs-level RX windows, the dispatcher task is the right answer (calling Lua synchronously from the runloop stalls MAC timing even after B) | ✅ with F13 dispatcher; synchronous-but-locked violates the timing contract |
+| **Websocket message callbacks** (`lua/modules/middleware/websocket.c:75-93`) | Fixed by rule B | esp_http_server worker threads; no Lua-under-foreign-lock identified; the `client_fds[]` race is a separate flaw (F14) untouched by F01b | ✅ corruption; F14 separate |
+| **Timer daemon callbacks** (`lua/modules/sys/tmr.c`) | Fixed by rule B (the registry access also becomes lock-protected) | The daemon waits on the VM lock instead of corrupting state — liveness, not death: one slow Lua handler delays all timers (inherent to running Lua in a foreign task) | ✅, with a documented "handler runs under VM lock" liveness consequence |
+| **Sensor deferred callbacks** (`sys/drivers/sensor.c`) | Fixed by rule B once the callback runs in the deferred task (never in the ISR — rule B forbids `vm_lock` from ISR context, which F01b explicitly states) | The ISR→queue→task plumbing already exists post-fix; consistent | ✅ |
+| **rc-switch listen threads** (`rc-switch/rc-switch.c:112-127,136-166`) | Fixed by rule B | No foreign lock into Lua; but the "second async listen overwrites `receive_callback` while old detached threads still hold it" is a lifecycle race (F23) — fixable by doing the pointer swap under the VM lock, but F01b does not do that by itself | ✅ corruption; ⚠️ teardown-under-lock addendum |
+
+The precise claims F01b can make:
+
+1. **Universal fix from rule B**: the *data-race corruption* — two threads in
+   one `global_State` simultaneously — is fixed for every site, because
+   `luaS_callback_call` becomes the single serialized funnel and each site's
+   code needs no per-site change for this.
+2. **Rule C is not optional boilerplate — it is the actual work** for two
+   sites: Paho and LoRa must get the F13 dispatcher-task pattern, or B alone
+   converts their crash bugs into deadlock bugs. Telnet/http/CoAP/rc-switch
+   just need a "no foreign lock held across the Lua call" audit.
+3. **Three sites expose flaws F01b deliberately does not fix**, because they
+   are filed elsewhere: the http per-request Lua global (F09/F12), and the
+   telnet/websocket/coap/rc-switch handle-lifecycle races (F14/F23). F01b
+   makes them *fixable* (all mutations under the VM lock become race-free)
+   but does not fix them.
+
+That is the honest boundary of F01b: it is a correctness floor (no more
+corruption, no more lock leak on interrupt) plus an enforced concurrency
+protocol (no Lua under foreign locks, release before blocking), with the
+per-site dispatcher/teardown work as its mandatory companions for Paho and
+LoRa.

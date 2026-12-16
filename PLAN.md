@@ -2877,6 +2877,31 @@ is one global recursive mutex held across whole pcalls, and an error thrown from
 the count hook longjmps past lua_unlock leaving the lock permanently corrupted
 (Flaw 1, design-flaws.md).
 
+TODO: Design flaw F01b (alternative to F01) — per-task Lua threads with a corrected global VM lock
+Keep thread.start creating a separate FreeRTOS task, each Lua thread with its own
+lua_State (lua_newthread) sharing global_State, and fix the lock instead of
+replacing the threading model: (A) project-owned recursive VM lock with
+vm_lock_depth in struct lua_State saved/restored by luaD_pcall so error longjmps
+release exactly the held locks (fixes the hook-throw lock corruption); (B)
+luaS_callback_call and all other foreign-task Lua entries acquire the lock (never
+from ISR — deferred tasks per F13); (C) blocking primitives
+(thread.sleep*/event:wait/tmr delays/blocking reads/MQTT-HTTP waits) release the
+lock at the block point and re-acquire after, with the rule "never hold a foreign
+C lock while waiting for the VM lock" (middleware glue copies payload and drops
+its mutex before calling Lua; library-owned threads use a F13 dispatcher task);
+priority-inheritance mutex, TWDT feed at the block point; (D) lock-aware
+lifecycle: pcall-wrapped thread bodies, cooperative thread.stop that only kills
+parked tasks, close thread lua_States under the lock, restart path joins threads
+and lua_close under the lock. Rule C is mandatory work, not boilerplate: the
+Paho MQTT receive-thread callback and the LoRa LMIC EV_TXCOMPLETE callback must
+get the F13 dispatcher-task pattern, because lock-only wiring turns their data
+races into ABBA deadlocks (Paho holds mqttasync_mutex across msgArrived, and the
+LMIC runloop must not call Lua synchronously during µs-level RX windows). Full design in notes/task_table_pass_alternative.md
+(includes how it preserves fs_images/gdisplay/task_table_pass.lua unmodified and
+the trade-off table vs F01). Trade-offs: removes corruption and the lock leak on
+error mechanically, removes the freeze via the release protocol, but deadlock-by-
+composition remains possible where the single-owner design makes it impossible.
+
 TODO: Design flaw F02 — remove or fix the malloc-failure GC hook
 __wrap__malloc_r/_calloc_r/_realloc_r route every OOM in the image into
 __garbage_collector, which runs luaC_fullgc twice with no VM lock from arbitrary
