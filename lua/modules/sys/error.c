@@ -89,8 +89,9 @@ int luaL_driver_error(lua_State* L, driver_error_t *error) {
 			owner_unit = (owner_unit & 0xff00) >> 8;
 		}
 
-		free(error->lock_error);
-	    free(error);
+		// One free rule (driver_error_free releases lock_error and the
+		// wrapper; a LOCK error owns no msg)
+		driver_error_free(error);
 
         ret_val = luaL_error(L,
             "%s%d is used by %s%d",
@@ -116,11 +117,8 @@ int luaL_driver_error(lua_State* L, driver_error_t *error) {
 
     	exception = error->exception;
 
-    	if (memory_check_in_heap((void *)error->msg)) {
-    		free((void *)error->msg);
-    	}
-
-    	free(error);
+    	// One free rule (driver_error_free releases the heap msg and the wrapper)
+    	driver_error_free(error);
 
     	if (ext_msg) {
             ret_val = luaL_error(L,

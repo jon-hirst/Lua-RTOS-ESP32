@@ -275,6 +275,16 @@ void driver_unlock(const driver_t *owner_driver, int owner_unit, const driver_t 
 
 driver_error_t *driver_error(const driver_t *driver, uint32_t code, const char *msg);
 
+/**
+ * @brief The one free rule for driver errors. Frees the error and, when
+ *        present, what it owns: a heap-allocated msg (only OPERATION
+ *        errors can carry one) and the lock_error of a LOCK error.
+ *        Never frees the shared no-memory fallback, and accepts NULL.
+ *
+ * @param error The error to free.
+ */
+void driver_error_free(driver_error_t *error);
+
 void _driver_init();
 char *driver_target_name(const driver_t *target_driver, int target_unit, const char *tag);
 

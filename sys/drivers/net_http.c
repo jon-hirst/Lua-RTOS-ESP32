@@ -221,7 +221,9 @@ driver_error_t *net_http_get(net_http_client_t *client, const char *resource, co
 
     // Read
     if (net_http_read_line(client, http_response, sizeof(http_response)) <= 0) {
-        return NULL;
+        // Not a success: without this the caller reads NULL as success with
+        // response->code never set
+        return driver_error(NET_DRIVER, NET_ERR_INVALID_RESPONSE, "no response line");
     }
 
     protocol = strtok(http_response, "/");
@@ -299,10 +301,17 @@ driver_error_t *net_http_read_response(net_http_response_t *response, uint8_t *b
 
     if (response->size > 0) {
         int readed = net_http_read_chunk(response->client, buffer, (response->size > size)?size:response->size);
-        if (readed >= 0) {
-            response->size = response->size - readed;
+        if (readed <= 0) {
+            // A failed chunk read must reach the caller: response->size
+            // would stay undecremented, giving the Lua layer an infinite
+            // read loop over a dead connection. readed == 0 means the peer
+            // closed the connection with bytes still owed (a complete
+            // transfer decrements size to 0 before this ever runs).
+            response->len = readed;
+            return driver_error(NET_DRIVER, NET_ERR_INVALID_RESPONSE, "connection lost while reading response");
         }
 
+        response->size = response->size - readed;
         response->len = readed;
     }
 

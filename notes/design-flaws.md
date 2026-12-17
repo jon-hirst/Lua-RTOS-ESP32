@@ -202,6 +202,35 @@ conventions.
 - Error attribution is decoupled from message tables (`rmt` raises GPIO-driver
   errors carrying RMT codes, `rmt.c:310-311,447-448`).
 
+**Fixed (F06)** — (1) `driver_error()` never returns NULL: an OOM during
+error reporting returns a shared static fallback driver_error_t (generic
+message; `driver_get_err_msg` tolerates its NULL driver), so the ~557
+`if (error)` sites can no longer read internal OOM as success; the `unit`
+and `lock_error` fields, never previously initialised on the malloc path,
+are set. One free rule exists as `driver_error_free()` (driver.h/driver.c):
+frees the wrapper, a heap msg only for OPERATION errors
+(`memory_check_in_heap`, the same shape error.c used to hand-roll — heap
+messages in wifi/eth are now ownership-clean), and `lock_error` for LOCK
+errors; the fallback and NULL are accepted no-ops; `luaL_driver_error`
+routes through it. `driver_lock`'s revoked fast path no longer leaks the
+wrapper returned by `lock_resources` (it extracted `lock_error` and
+returned it bare). wifi/eth's unformatted-message path no longer
+panics on its own 40-byte malloc failure — it returns a fixed-message
+error instead, and eth's copy-paste message says eth. (2) The NULL
+conflation trio: `net_http_get` returns `NET_ERR_INVALID_RESPONSE "no
+response line"` on a failed header read (was NULL success with
+`response->code` unset); `net_http_read_response` errors on `SSL_read <= 0`
+(was: silent `size` undecrement → infinite Lua read loop; `readed == 0`
+means peer closed with bytes owed since a completed transfer reduces size
+to 0 first); `net_lookup` returns `NET_ERR_NAME_CANNOT_BE_RESOLVED` when
+getaddrinfo succeeds with no AF_INET result (was: NULL success, caller's
+address left as-is). (3) Translators: `rmt_check` errors on everything
+except `ESP_OK` (unknown codes → generic `RMT_ERR_FAIL "esp error not
+mapped"`), with the four ESP_ERR_INVALID_STATE-tolerant sites verified to
+still pre-filter; `i2c_new_master_bus`'s check gained its missing else
+branch. rmt's sanity checks attribute `RMT_DRIVER`, matching the tables the
+error layer resolves.
+
 ## 7. Every driver and Lua binding hand-writes its error-path cleanup
 
 There is no error-unwind convention (no goto-clean, no RAII helper; the binding

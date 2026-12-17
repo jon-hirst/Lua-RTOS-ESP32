@@ -3710,7 +3710,7 @@ an SD card for FAT (invariant now fixed), and luatool fs-busy refusal
 User runs idf.py build. Update the Flaw 4 section in notes/design-flaws.md,
 move the steps to DONE.
 
-TODO: Design flaw F05 — teardown/lifecycle contract for drivers and servers
+DONE: Design flaw F05 — teardown/lifecycle contract for drivers and servers
 Drivers are registered but never torn down (permanently held GPIO locks, displays
 not tearable); servers tear down via vTaskDelete of blocked tasks and delete
 queues their ISRs still post into; each future uninit feature must rediscover
@@ -3792,17 +3792,131 @@ clear before deleting the queues, falling back to vTaskDelete of a straggler
 (deterministic-exit miss is documented, cannot wait forever). ISRs detached,
 sockets closed as before.
 
-DOING: F05 step 4 — compile check and close out
+DONE: F05 step 4 — compile check and close out
+The user ran idf.py build — passed. The Flaw 5 section in
+notes/design-flaws.md carries the convention + the two implemented teardowns
+and the honest remaining census (CAN, eth, the display drivers,
+owire/MCP23S17/adc/dac still release nothing; each gains a destroy when its
+uninit feature lands; other servers' vTaskDelete teardowns are F10/F14
+scope). All four F05 steps closed. Compile-verified only; hardware-
+exercisable checks: lorattn stop/start cycling on a single-channel gateway
+board (ISRs detached, queues freed, sockets closed) and a future UART
+re-setup after uart_stop.
 User runs idf.py build. Update the Flaw 5 section in notes/design-flaws.md
 with the convention + the two implemented teardowns + the remaining census
 (explicit list of drivers still without destroys), move steps to DONE.
 
-TODO: Design flaw F06 — one error model: NULL must mean one thing
+DONE: Design flaw F06 — one error model: NULL must mean one thing
 NULL conflates no-error, no-data and success (net_http_get, net_http_read_response,
 net_lookup); driver_error returns NULL on internal OOM which reads as success at
 557 call sites; no free helper, leaked wrapper structs in driver_lock fast path,
 drivers who malloc msg make ownership undefined; esp_err translators swallow
 unknown codes as success (Flaw 6).
+Investigation note: ownership of a malloc'd msg is actually decidable already —
+the Lua error layer checks memory_check_in_heap(error->msg) before freeing
+(lua/modules/sys/error.c), but the check is hand-rolled at every consumer; the
+fix is the helper, not forbidding heap messages.
+
+DONE: F06 step 1 — driver_error never returns NULL, one free helper, no leaks (sys/sys/driver.h, sys/sys/driver.c, lua/modules/sys/error.c)
+Carried out, plus two hygiene fixes found in passing. driver.c: a static
+_driver_error_no_mem fallback (generic message, NULL driver) is returned by
+driver_error() when its allocation fails, so the ~557 if (error) call sites
+can no longer read internal OOM as success; driver_error() also initialises
+unit and (locks build) lock_error, which were never set before. New
+driver_error_free() implements the one free rule — frees the wrapper, a
+heap-allocated msg only for OPERATION errors (memory_check_in_heap guard,
+matching the LOCK-error shapes error.c used to special-case), and
+lock_error for LOCK errors; it never frees the fallback and accepts NULL —
+declared in driver.h with the contract. driver_get_err_msg tolerates the
+fallback's NULL driver (returns its generic message). error.c's hand-rolled
+free sequences (lock_error+wrapper / msg+wrapper) both go through
+driver_error_free(). driver_lock's revoked-fast-path no longer leaks the
+wrapper returned by lock_resources: lock_error is extracted, the wrapper
+freed, the bare lock_error returned as the contract between drivers
+requires. Hygiene: driver_lock_error also leaves msg unset (uninit read
+risk) — documented here, left as-is since the LOCK branch never frees msg.
+driver_error(): a static fallback driver_error_t (generic "no memory to
+report the error" message) is returned when the allocation fails, so the
+~557 `if (error)` call sites can no longer read internal OOM as success;
+driver_get_err_msg is made tolerant of the fallback's NULL driver.
+driver_error_free(error): the one free rule — skips the fallback, frees a
+heap-allocated msg (memory_check_in_heap guard, the same rule error.c
+hand-rolls) and for LOCK errors the lock_error — declared in driver.h.
+error.c migrates its manual free sequences to the helper (message copies
+happen before, unchanged). driver_lock's fast path stops leaking the
+driver_error_t wrapper returned by lock_resources: extract lock_error, free
+the wrapper.
+
+DONE: F06 step 2 — wifi/eth: no panic inside error reporting, defined ownership (sys/drivers/wifi.c, sys/drivers/eth.c)
+Carried out. Both translators' default case: malloc failure no longer
+panics — it returns a driver_error with a fixed message ("missing wifi/eth
+error case"), still non-NULL, still non-NULL-fallback; the heap-carrying
+path stays, ownership now defined end to end through driver_error_free().
+eth's copy-paste message now says eth.
+The default esp_err cases malloc a 40-byte message and panic("not enough
+memory") when that fails — panicking inside an error reporter is not an
+error model. On malloc failure they fall back to a fixed-message
+driver_error instead (still non-NULL). eth's copy-paste keeps saying
+"missing wifi error case" — it says eth. The heap-messages themselves stay:
+with driver_error_free() their ownership is defined end to end.
+
+DONE: F06 step 3 — the NULL conflation trio returns errors (sys/drivers/net_http.c, sys/drivers/net.c)
+Carried out. net_http_get: the read-line-failure path (readed <= 0) now
+returns NET_ERR_INVALID_RESPONSE "no response line" instead of NULL — the
+Lua wrapper's error path exists for it and response->code stays untouched on
+error (the wrapper only reads it on success). net_http_read_response: a
+negative SSL_read result now returns NET_ERR_INVALID_RESPONSE "connection
+lost while reading response" instead of silently keeping response->size
+undecremented — the Lua layer's while (response.size > 0) loop (with its
+negative-length lua_pushlstring) is now bounded by a real error, and the
+wrapper's per-error destroy-client path runs. Net effect: readed 0 (EOF
+with nothing more, e.g. exact-size transfer) still clears size and is not
+an error. net_lookup: getaddrinfo success with no AF_INET result now frees
+the addrinfo and returns NET_ERR_NAME_CANNOT_BE_RESOLVED "no AF_INET
+result" instead of NULL success with the caller's sockaddr untouched.
+net_http_get: the read-line-failure path returns NULL (reads as success,
+with response->code never set) — it returns NET_ERR_INVALID_RESPONSE now.
+net_http_read_response: never returns an error and SSL_read's -1 leaves
+response->size undecremented, giving the Lua layer an infinite read loop
+(lua_pushlstring with a negative length) — a failed chunk read is
+NET_ERR_INVALID_RESPONSE now and the Lua wrapper's destroy-on-error path
+finally runs. net_lookup: getaddrinfo success with no AF_INET result frees
+the addrinfo and returns NULL success with the caller's address untouched —
+it returns NET_ERR_NAME_CANNOT_BE_RESOLVED now.
+
+DONE: F06 step 4 — esp_err translators stop swallowing, rmt attribution matches its tables (sys/drivers/rmt.c, sys/drivers/i2c.c)
+Carried out. rmt_check(): ESP_OK is the only NULL now; the four mapped
+cases keep their specific RMT errors and the default maps every other
+esp_err to RMT_ERR_FAIL "esp error not mapped" — invalid arguments can no
+longer fall through as success. Verified the guard pattern around each of
+its eight call sites before changing it: the four sites that tolerate
+ESP_ERR_INVALID_STATE still pre-filter it themselves, so behavior there is
+unchanged. i2c_new_master_bus's result now has an else branch (invalid arg
+→ I2C_ERR_INVALID_UNIT, anything else → I2C_ERR_CANT_INIT) instead of
+silently continuing as if the bus existed. rmt_setup_rx/rmt_setup_tx
+sanity-check errors attribute RMT_DRIVER (with RMT_ERR_*) instead of
+GPIO_DRIVER, matching the RMT message tables the Lua error layer resolves
+them against.
+rmt_check() and the i2c_new_master_bus check are whitelists: any esp_err
+outside the four listed cases falls through as success, so for example
+ESP_ERR_INVALID_ARG becomes a working driver. rmt_check returns NULL only
+for ESP_OK and maps any other code to a generic RMT error with a
+"esp error not mapped" message; the i2c calls get the same else branch.
+rmt's sanity checks raise driver exceptions (RMT_ERR_*) attributed to
+GPIO_DRIVER — decoupled from its own message tables; they attribute
+RMT_DRIVER now.
+
+DONE: F06 step 5 — compile check and close out
+The user ran idf.py build — passed (including the late refinement in
+net_http_read_response where readed == 0 is also an error, covering a peer
+that closes the connection with bytes still owed). The Flaw 6 section in
+notes/design-flaws.md carries the fix summary across all three halves. All
+five F06 steps closed. Compile-verified only; hardware-exercisable checks:
+an http get against a server that truncates its response (the read loop now
+ends in an error and destroys the client), a lookup of an address with no
+IPv4 result, and any invalid RMT/i2c setup argument (was swallowed).
+User runs idf.py build. Update the Flaw 6 section in notes/design-flaws.md,
+move the steps to DONE.
 
 TODO: Design flaw F07 — uniform error-path cleanup convention for drivers and bindings
 No goto-clean/RAII/exception-unwind convention; live instances: stepper_setup

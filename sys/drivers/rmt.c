@@ -294,21 +294,28 @@ static int rmt_create_devices() {
     return 0;
 }
 
+/*
+ * Translate an esp_err_t from the IDF RMT driver into a driver error. NULL
+ * only for ESP_OK; every other code — whitelisted or not — becomes an
+ * error, so unknown failures can no longer fall through as success.
+ */
 static driver_error_t *rmt_check(esp_err_t err) {
 	switch (err) {
+		case ESP_OK: return NULL;
+
 		case ESP_ERR_NO_MEM: return driver_error(RMT_DRIVER, RMT_ERR_NOT_ENOUGH_MEMORY, NULL);
 		case ESP_ERR_NOT_FOUND: return driver_error(RMT_DRIVER, RMT_ERR_NO_MORE_RMT, NULL);
 		case ESP_ERR_NOT_SUPPORTED: return driver_error(RMT_DRIVER, RMT_ERR_NOT_SUPPORTED, NULL);
 		case ESP_FAIL: return driver_error(RMT_DRIVER, RMT_ERR_FAIL, NULL);
-	}
 
-	return NULL;
+		default: return driver_error(RMT_DRIVER, RMT_ERR_FAIL, "esp error not mapped");
+	}
 }
 
 driver_error_t *rmt_setup_rx(int pin, rmt_pulse_range_t range, rmt_filter_ticks_thresh_t filter_ticks, rmt_idle_threshold_t idle_threshold, int *deviceid) {
     // Sanity checks
     if (!(GPIO_ALL_OUT & (GPIO_BIT_MASK << pin))) {
-        return driver_error(GPIO_DRIVER, RMT_ERR_INVALID_PIN, NULL);
+        return driver_error(RMT_DRIVER, RMT_ERR_INVALID_PIN, NULL);
     }
 
     if (range >= RMTPulseRangeMAX) {
@@ -445,7 +452,7 @@ driver_error_t *rmt_setup_rx(int pin, rmt_pulse_range_t range, rmt_filter_ticks_
 driver_error_t *rmt_setup_tx(int pin, rmt_pulse_range_t range, rmt_idle_level idle_level, rmt_callback_t callback, int *deviceid) {
     // Sanity checks
     if (!(GPIO_ALL_IN & (GPIO_BIT_MASK << pin))) {
-        return driver_error(GPIO_DRIVER, RMT_ERR_INVALID_PIN, NULL);
+        return driver_error(RMT_DRIVER, RMT_ERR_INVALID_PIN, NULL);
     }
 
     if (idle_level >= RMTIdleMAX) {

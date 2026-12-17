@@ -52,6 +52,7 @@
 #include <sys/syslog.h>
 #include <sys/panic.h>
 #include <sys/mutex.h>
+#include <sys/memory.h>
 
 #include <drivers/pwm.h>
 #include <drivers/adc.h>
@@ -105,6 +106,11 @@ const driver_t *driver_get_by_exception_base(const uint32_t exception_base) {
 
 // Get error message string fom a driver error
 const char *driver_get_err_msg(driver_error_t *error) {
+	if (!error->driver) {
+		// Fallback error for an exhausted heap: no message table to search
+		return error->msg ? error->msg : "unknown driver error";
+	}
+
 	driver_message_t *msg = (driver_message_t *)error->driver->error;
 
 	while (msg->message) {
@@ -162,7 +168,22 @@ driver_error_t *driver_lock_error(const driver_t *driver, driver_unit_lock_error
 }
 #endif
 
-// Create a driver error
+// Shared fallback error for the case where the heap is too exhausted to
+// report an error: NULL would read as "success" at the call sites
+static driver_error_t _driver_error_no_mem = {
+    .type = OPERATION,
+    .driver = NULL,
+    .unit = 0,
+    .exception = 0,
+    .msg = "no memory left to report the error",
+#if CONFIG_LUA_RTOS_USE_HARDWARE_LOCKS
+    .lock_error = NULL,
+#endif
+};
+
+// Create a driver error. Never returns NULL: on OOM a shared fallback is
+// returned, carrying a generic message, so no call site can mistake an
+// internal allocation failure for success.
 driver_error_t *driver_error(const driver_t *driver, uint32_t exception, const char *msg) {
 	driver_error_t *error;
 
@@ -170,11 +191,48 @@ driver_error_t *driver_error(const driver_t *driver, uint32_t exception, const c
     if (error) {
         error->type = OPERATION;
         error->driver = driver;
+        error->unit = 0;
         error->exception = exception;
         error->msg = msg;
+#if CONFIG_LUA_RTOS_USE_HARDWARE_LOCKS
+        error->lock_error = NULL;
+#endif
+    } else {
+        return &_driver_error_no_mem;
     }
 
     return error;
+}
+
+/*
+ * The one free rule for driver errors: a heap-allocated msg belongs to the
+ * error (only OPERATION errors may carry one), a LOCK error owns its
+ * lock_error, and the shared fallback is never freed.
+ */
+void driver_error_free(driver_error_t *error) {
+    if (!error) {
+        return;
+    }
+
+    if (error == &_driver_error_no_mem) {
+        return;
+    }
+
+#if CONFIG_LUA_RTOS_USE_HARDWARE_LOCKS
+    if (error->type == LOCK) {
+        if (error->lock_error) {
+            free(error->lock_error);
+            error->lock_error = NULL;
+        }
+    }
+#endif
+
+    if ((error->type == OPERATION) && error->msg && memory_check_in_heap((void *)error->msg)) {
+        free((void *)error->msg);
+        error->msg = NULL;
+    }
+
+    free(error);
 }
 
 char *driver_target_name(const driver_t *target_driver, int target_unit, const char *tag) {
@@ -297,7 +355,9 @@ driver_unit_lock_error_t *driver_lock(const driver_t *owner_driver, int owner_un
 			mtx_unlock(&driver_mtx);
 
 			if ((error = target_driver->lock_resources(target_unit, flags, NULL))) {
-				// Target driver has no locks, then grant access
+				// The inner lock was revoked: keep the lock_error (the
+				// caller's property) and free the error wrapper that
+				// carried it, which used to leak here
 				#if DRIVER_LOCK_DEBUG
 				syslog(LOG_DEBUG,"driver lock by %s%d on %s revoked\r\n",
 						owner_driver->name, owner_unit,
@@ -308,7 +368,10 @@ driver_unit_lock_error_t *driver_lock(const driver_t *owner_driver, int owner_un
 
 				driver_unlock_all(owner_driver, owner_unit);
 
-				return error->lock_error;
+				driver_unit_lock_error_t *lock_error = error->lock_error;
+				free(error);
+
+				return lock_error;
 			} else {
 				// Target driver has no locks, then grant access
 				#if DRIVER_LOCK_DEBUG

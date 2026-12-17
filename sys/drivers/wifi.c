@@ -291,7 +291,9 @@ driver_error_t *wifi_check_error(esp_err_t error) {
 
             buffer = malloc(40);
             if (!buffer) {
-                panic("not enough memory");
+                // Reporting an error must not panic or return NULL; the
+                // number goes unreported, the error does not
+                return driver_error(WIFI_DRIVER, WIFI_ERR_CANT_INIT, "missing wifi error case");
             }
 
             snprintf(buffer, 40, "missing wifi error case %d", error);

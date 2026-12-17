@@ -388,6 +388,15 @@ driver_error_t *i2c_attach(int unit, int mode, int speed, int addr10_en, int add
         } else if (err == ESP_ERR_NOT_FOUND) {
             i2c_unlock(unit);
         	return driver_error(I2C_DRIVER, I2C_ERR_NO_MORE_DEVICES_ALLOWED, NULL);
+		} else if (err != ESP_OK) {
+            // Not a success: unmapped esp_err codes can no longer fall
+            // through as if the bus was created
+            i2c_unlock(unit);
+            if (ESP_ERR_INVALID_ARG == err) {
+                return driver_error(I2C_DRIVER, I2C_ERR_INVALID_UNIT, NULL);
+            }
+
+            return driver_error(I2C_DRIVER, I2C_ERR_CANT_INIT, NULL);
 		}
     }
 

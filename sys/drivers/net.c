@@ -339,6 +339,11 @@ retry:
             address->sin_port = htons(port);
             address->sin_family = family = AF_INET;
             address->sin_addr = ((struct sockaddr_in*)(found->ai_addr))->sin_addr;
+        } else {
+            // getaddrinfo succeeded but resolved nothing usable for this
+            // caller: not a success, the address is left untouched
+            freeaddrinfo(result);
+            return driver_error(NET_DRIVER, NET_ERR_NAME_CANNOT_BE_RESOLVED, "no AF_INET result");
         }
 
         freeaddrinfo(result);
