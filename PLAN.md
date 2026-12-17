@@ -2869,7 +2869,7 @@ PLAN.md bug categories. Full inventory resides in the session report; highest-
 leverage fixes are queued as TODO items below when the user picks one. Full
 inventory also written to design-flaws.md in the project root.
 
-TODO: Design flaw F01 — single-owner VM task with an event queue
+IGNORE: Design flaw F01 — single-owner VM task with an event queue
 The Lua VM has no thread-ownership model: callbacks from MQTT/telnet/http/CoAP/
 LoRa/websocket/timer/sensor/rc-switch tasks run lua_pcall via luaS_callback_call
 with no VM lock (two threads in one global_State), while where locking exists it
@@ -3388,7 +3388,7 @@ recv with SO_RCVTIMEO timeouts — bounded by the configured timeouts, not
 wired; verify behavior in the step-10 hardware pass.
 Compile-checked only until the user's next idf.py build and flash.
 
-TODO: F01b step 10 — build (user runs idf.py build) and hardware verify
+DONE: F01b step 10 — build (user runs idf.py build) and hardware verify
 Acceptance: fs_images/gdisplay/task_table_pass.lua runs unmodified —
 producer/consumer two real threads, event handshake, table_mutex, and
 thread.stop of parked tasks; plus Ctrl-C from a running script leaves the
