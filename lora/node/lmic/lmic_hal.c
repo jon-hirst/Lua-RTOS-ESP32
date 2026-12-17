@@ -35,6 +35,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/timers.h"
+#include "freertos/task.h"
 #include "freertos/event_groups.h"
 #include "freertos/queue.h"
 
@@ -60,9 +61,27 @@
 #include <drivers/spi.h>
 #include <drivers/power_bus.h>
 
-#define LMIC_HAL_INTERRUPTS 0
+// Runloop task handle, defined in oslmic.c. Used by the DIO ISR and
+// hal_resume to wake the scheduler through its task notification.
+extern TaskHandle_t xRunLoop;
 
 /*
+ * Critical section primitive for the LMIC scheduler.
+ *
+ * LMIC's os_* functions were written around hal_disableIRQs/hal_enableIRQs
+ * as the scheduler's only mutual-exclusion mechanism; the stock macro pair
+ * below compiled to no-ops, which left the OS job lists — mutated by the
+ * runloop task and by foreign tasks such as lora_setup's os_setCallback —
+ * without any serialization at all.
+ *
+ * The restored section is a task-context mutual exclusion on the recursive
+ * lmic_hal_mtx, not a global interrupt freeze: the DIO ISR only posts a
+ * wakeup and touches no LMIC or radio state (see dio_intr_handler), and
+ * FreeRTOS mutexes give priority inheritance for the SPI-heavy radio work
+ * these sections contain. The recursive type is load-bearing:
+ * os_setCallback calls os_clearCallback, each wrapped in its own
+ * disable/enable pair.
+ *
  * Mutex for protect critical regions
  */
 static struct mtx lmic_hal_mtx;
@@ -72,18 +91,19 @@ static struct timeval start_tv;
 
 static int spi_device;
 
-#if LMIC_HAL_INTERRUPTS
-static int nestedInterrupts  = 0;
-#endif
-
  /*
   * This is an event group handler for sleep / resume os_runloop.
   * When os_runloop has nothing to do waits for an event.
   */
- #define evLMIC_SLEEP ( 1 << 0 )
 
-// This queue is for resume the os_runloop loop
-QueueHandle_t lmicSleepEvent;
+/*
+ * The runloop task is woken through its task notification, which latches
+ * and accumulates where the old 1-slot lmicSleepEvent queue with two
+ * timeout-0 producers (the DIO ISR and hal_resume from foreign tasks)
+ * silently dropped events that arrived while the runloop was busy.
+ */
+#define LMIC_WAKE_DIO    (1 << 0)   // a DIO interrupt fired; run the IRQ handler
+#define LMIC_WAKE_RESUME (1 << 1)   // new work was queued; just rescan
 
 // This queue is for send a command to LMIC for ensure that
 // this command is executed into the LMIC thread
@@ -99,9 +119,9 @@ QueueHandle_t lmicCommand;
  */
 
  static void IRAM_ATTR dio_intr_handler(void* arg) {
-	uint32_t d = 1;
-
-	xQueueSendFromISR(lmicSleepEvent, &d, NULL);
+	if (xRunLoop) {
+		xTaskNotifyFromISR(xRunLoop, LMIC_WAKE_DIO, eSetBits, NULL);
+	}
 }
 
 #if CONFIG_LUA_RTOS_USE_HARDWARE_LOCKS
@@ -198,11 +218,11 @@ driver_error_t *lmic_hal_init (void) {
 		}
 	#endif
 
-	lmicSleepEvent = xQueueCreate(1, sizeof(uint32_t));
 	lmicCommand = xQueueCreate(1, sizeof(lmic_command_t));
 
-	// Create mutex
-    mtx_init(&lmic_hal_mtx, NULL, NULL, 0);
+	// Create mutex (recursive: the LMIC sections nest, and MTX_RECURSE
+	// actually creates a semaphore — opts=0 does not, per sys/sys/mutex.c)
+	mtx_init(&lmic_hal_mtx, NULL, NULL, MTX_RECURSE);
 
     // Get start time
 	gettimeofday(&start_tv, NULL);
@@ -273,40 +293,36 @@ u1_t IRAM_ATTR hal_spi (u1_t outval) {
 }
 
 void IRAM_ATTR hal_disableIRQs (void) {
-#if LMIC_HAL_INTERRUPTS
+	// Task-context mutual exclusion for the LMIC scheduler; nesting
+	// is handled by the recursive mutex. See the comment above its
+	// declaration.
 	mtx_lock(&lmic_hal_mtx);
-	if (nestedInterrupts++ == 0) {
-		mtx_unlock(&lmic_hal_mtx);
-		portDISABLE_INTERRUPTS();
-	} else {
-		mtx_unlock(&lmic_hal_mtx);
-	}
-#endif
 }
 
 void IRAM_ATTR hal_enableIRQs (void) {
-#if LMIC_HAL_INTERRUPTS
-	mtx_lock(&lmic_hal_mtx);
-	if (--nestedInterrupts == 0) {
-		mtx_unlock(&lmic_hal_mtx);
-		portENABLE_INTERRUPTS();
-	} else {
-		mtx_unlock(&lmic_hal_mtx);
-	}
-#endif
+	mtx_unlock(&lmic_hal_mtx);
 }
 
 void IRAM_ATTR hal_resume (void) {
-	uint32_t d = 0;
-
-	xQueueSend(lmicSleepEvent, &d, 0);
+	if (xRunLoop) {
+		xTaskNotify(xRunLoop, LMIC_WAKE_RESUME, eSetBits);
+	}
 }
 
+/*
+ * Sleep until the next wake event. The notification value latches every
+ * wake that arrived while the runloop was busy, so nothing is lost; DIO
+ * events that coalesce into one value are still handled correctly —
+ * radio_irq_handler(0) reads the radio's IRQ registers to find the cause.
+ */
 void hal_sleep (void) {
-	uint32_t d = 0;
+	if (xRunLoop == NULL) {
+		// Runloop task not yet started: nothing can wake us, so do not wait
+		return;
+	}
 
-	xQueueReceive(lmicSleepEvent, &d, portMAX_DELAY);
-	if (d == 1) {
+	uint32_t wake = ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+	if (wake & LMIC_WAKE_DIO) {
 		radio_irq_handler(0);
 	}
 }
@@ -406,9 +422,15 @@ void hal_lmic_command() {
 
 	if (xQueueReceive(lmicCommand, &command, 0)) {
 		if (command.command == LMICTx) {
-			LMIC_setTxData2(command.tx.port, command.tx.payload,  command.tx.payload_len,  command.tx.cnf);
-
-			free(command.tx.payload);
+			if (LMIC_setTxData2(command.tx.port, command.tx.payload,  command.tx.payload_len,  command.tx.cnf) != 0) {
+				// The MAC rejected the TX (LMIC_setTxData2 returns -2 for
+				// a payload over its frame-size limit): free the payload
+				// copy and wake lora_tx, which otherwise waits forever on
+				// a TX-complete event that can never come while holding
+				// lora_mtx.
+				free(command.tx.payload);
+				lora_tx_rejected();
+			}
 		} else if (command.command == LMICJoin) {
 			LMIC_startJoining();
 		}

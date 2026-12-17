@@ -81,6 +81,28 @@ through `_malloc_r`.
   failures** (`lmic_hal.c:201,101-105,299-303`) — a dropped event means the
   transceiver IRQ is never processed and LMIC waits forever.
 
+**Fixed (F03)** — the three items above are now: (1) `hal_disableIRQs/
+hal_enableIRQs` are a real recursive-mutex critical section on `lmic_hal_mtx`
+(the old `mtx_init(..., 0)` never created a semaphore at all, per
+`sys/sys/mutex.c`'s early return, so the section could not work on any build);
+task-context mutual exclusion rather than a global interrupt freeze, which is
+the shape that protects `OS.scheduledjobs/runnablejobs` against the real
+foreign caller (`lora_setup` → `os_setCallback`) since the DIO ISR only posts
+a wakeup. (2) The wakeup queue is replaced by the runloop task's latched
+task notification (`LMIC_WAKE_DIO`/`LMIC_WAKE_RESUME` bits, `xRunLoop` now
+set at `os_runloop` entry where it had only ever been an initialized-to-NULL
+dead global): wakes arriving while the runloop runs a job are retained, not
+dropped; the `!OS.scheduledjobs` sleep test also moved inside the critical
+section. (3) `LMIC_setTxData2`'s return is checked in `hal_lmic_command` and
+rejections free the payload and signal `evLORA_TX_REJECTED` (new
+`LORA_ERR_TX_REJECTED`, "payload rejected: exceeds MAC frame size"), which
+`lora_tx` waits on, so an oversized payload errors back instead of deadlocking
+the driver. Remaining, out of F03's scope: `lora_tx` still mutates LMIC state
+directly from the lora task (`LMIC.seqnoUp`, `LMIC_setDrTxpow` →
+`engineUpdate` → radio SPI) instead of routing through `lmicCommand`, so the
+runloop and the lora task can still race around the radio; that belongs to
+the F10 one-event-queue rule.
+
 ## 4. Filesystem: mount/umount has no error contract, and umount/format destroys live open files
 
 - `mount_backend()` returns success regardless of backend result —

@@ -58,6 +58,7 @@ typedef enum {
 #define LORA_ERR_INVALID_BAND                       (DRIVER_EXCEPTION_BASE(LORA_DRIVER_ID) | 11)
 #define LORA_ERR_NOT_ALLOWED                        (DRIVER_EXCEPTION_BASE(LORA_DRIVER_ID) | 12)
 #define LORA_ERR_INVALID_FREQ                       (DRIVER_EXCEPTION_BASE(LORA_DRIVER_ID) | 13)
+#define LORA_ERR_TX_REJECTED                        (DRIVER_EXCEPTION_BASE(LORA_DRIVER_ID) | 14)
 
 extern const int lora_errors;
 extern const int lora_error_map;
@@ -92,6 +93,12 @@ driver_error_t *lora_join();
 driver_error_t *lora_tx(int cnf, int port, const char *data);
 
 void lora_set_rx_callback(lora_rx *callback);
+
+// Signal a waiting lora_tx that the LMIC runloop rejected a TX command
+// (for example a payload over the MAC frame-size limit): without it the
+// caller waits forever on the never-coming TX-complete event.
+void lora_tx_rejected(void);
+
 void _lora_init();
 
 #endif

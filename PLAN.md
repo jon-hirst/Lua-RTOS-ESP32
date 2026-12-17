@@ -3476,11 +3476,94 @@ OOMs). All four F02 steps closed. Compile-verified only: the hook's OOM path
 cannot be exercised without a real system-level OOM, so no hardware test was
 targeted for it.
 
-TODO: Design flaw F03 — LoRa LMIC node: restore critical sections and error routing
+DONE: Design flaw F03 — LoRa LMIC node: restore critical sections and error routing
 LMIC_HAL_INTERRUPTS compiled out removes LMIC's only critical section; ignored
 LMIC_setTxData2 return on oversized payloads makes lora_tx block forever holding
 lora_mtx (permanent driver deadlock); the 1-slot IRQ wakeup queue with two
 producers and ignored send failures can silently drop events (Flaw 3).
+
+DONE: F03 step 1 — restore the LMIC scheduler critical section (lmic_hal.c)
+Carried out. LMIC_HAL_INTERRUPTS and the nestedInterrupts counter are gone.
+hal_disableIRQs()/hal_enableIRQs() are now mtx_lock/mtx_unlock of
+lmic_hal_mtx for every build, and the mutex is really created:
+mtx_init(&lmic_hal_mtx, NULL, NULL, MTX_RECURSE) — the previous
+mtx_init(..., 0) call created no semaphore at all (sys/sys/mutex.c's
+early-return on opts==0), so today the restore of the section could only
+work with the fixed init. The recursive type covers the
+os_setCallback → os_clearCallback nesting. No global interrupt freeze:
+the DIO ISR only posts a wakeup (reworked in step 2).
+Replace the LMIC_HAL_INTERRUPTS-0 no-ops with a real recursive critical
+section on lmic_hal_mtx: mtx_init(..., MTX_RECURSE) — today mtx_init is called
+with opts=0, and per sys/sys/mutex.c that creates NO semaphore at all (opts==0
+== MTX_DEF but the early-return branch fires, the mutex never existed);
+hal_disableIRQs() becomes mtx_lock(&lmic_hal_mtx), hal_enableIRQs()
+mtx_unlock. Nested calls (os_setCallback → os_clearCallback, both inside their
+own disable/enable pairs) are handled by the recursive type. No
+portDISABLE_INTERRUPTS: the restored section protects task-context mutation of
+OS.scheduledjobs/runnablejobs (real foreign caller: lora_setup → os_setCallback,
+lora_lmic.c, while the runloop executes a job), and the DIO ISR only posts a
+wakeup and touches no LMIC/radio state.
+
+DONE: F03 step 2 — replace the 1-slot IRQ wakeup queue with a latched notification (lmic_hal.c, oslmic.c)
+Carried out. os_runloop sets xRunLoop = xTaskGetCurrentTaskHandle() at entry
+(the handle was declared but never assigned). dio_intr_handler now does
+xTaskNotifyFromISR(xRunLoop, LMIC_WAKE_DIO, eSetBits, NULL) guarded on the
+handle; hal_resume() notifies with LMIC_WAKE_RESUME; hal_sleep() waits with
+ulTaskNotifyTake(pdTRUE, portMAX_DELAY) and calls radio_irq_handler(0) when
+the DIO bit was in the latched value. Wake events that arrive while the
+runloop is running a job — dropped today by the full 1-slot queue with its
+two timeout-0 producers (the DIO ISR and task-level hal_resume) — now latch
+in the notification value and are seen at the next sleep; a return guard
+also makes hal_sleep a no-op if the handle is not set yet. The
+lmicSleepEvent queue is deleted. In os_runloop the !OS.scheduledjobs test
+moved inside the critical section (sleep_ok flag), so the only task acting
+on the emptiness of the job lists reads them locked. Coalesced DIO events
+are harmless: radio_irq_handler(0) reads the radio's IRQ registers to find
+the cause, not the line the interrupt came from.
+Assign xRunLoop at os_runloop entry (it is declared and initialized to NULL in
+oslmic.c but never set). dio_intr_handler → xTaskNotifyFromISR(xRunLoop,
+LMIC_WAKE_DIO, eSetBits) with the handle guard; hal_resume() →
+xTaskNotify(xRunLoop, LMIC_WAKE_RESUME, eSetBits); hal_sleep() →
+ulTaskNotifyTake(pdTRUE) and radio_irq_handler(0) when the DIO bit was set.
+Notifications latch and accumulate, so a DIO event arriving while the runloop
+is running a job — dropped today by the full 1-slot queue with its two
+timeout-0 producers — is now seen on the next sleep; coalesced DIO events are
+correct because radio_irq_handler(0) reads the radio's IRQ registers rather
+than the line the interrupt came from. Delete the lmicSleepEvent queue. In
+os_runloop, read the OS.scheduledjobs emptiness test inside the critical
+section before hal_sleep (it currently re-reads the list unlocked).
+
+DONE: F03 step 3 — route LMIC_setTxData2 failures back to lora_tx (lmic_hal.c, lora_lmic.c, lora.h)
+Carried out. lmic_hal.c hal_lmic_command: LMIC_setTxData2's return checked —
+on nonzero the payload copy is freed and lora_tx_rejected() signals the
+caller (the old code freed the payload and silently swallowed -2, leaving
+lora_tx waiting forever on a TX-complete event that can never come, still
+holding lora_mtx). lora.h: new LORA_ERR_TX_REJECTED (driver error 14),
+message "payload rejected: exceeds MAC frame size"; lora_tx_rejected()
+declared. lora_lmic.c: registry entry TxRejected, new evLORA_TX_REJECTED bit
+(1<<5) with a lora_tx_rejected() setter (guarded on loraEvent being alive),
+and lora_tx's event wait extended with the new bit — first branch returns the
+driver error and unlocks lora_mtx. The old wait-bit flags on the group are
+cleared on return (xClearOnExit is set), so a rejection can't leak into a
+later lora_tx.
+hal_lmic_command: check LMIC_setTxData2's return; on nonzero free the payload
+and set a TX-rejected signal. lora_lmic.c: new evLORA_TX_REJECTED event bit
+(1<<5) and lora_tx_rejected() setter; lora_tx waits for the new bit too and
+returns a new driver error (LORA_ERR_TX_REJECTED, message "payload rejected:
+exceeds MAC frame size") instead of waiting forever on evLORA_TX_COMPLETE —
+today an oversized payload (LMIC caps at 52 bytes, lora_tx accepts up to 255)
+returns -2 into the void and lora_tx blocks forever on portMAX_DELAY still
+holding lora_mtx, deadlocking the whole driver.
+
+DONE: F03 step 4 — compile check and close out
+The user ran idf.py build — passed. The Flaw 3 section in
+notes/design-flaws.md carries the fix summary for all three items, with the
+remaining lora-task-direct-LMIC-state mutation documented as F10 scope.
+Compile-verified only: exercising the fixes on hardware would need a node
+with an SX1276/SX1272 transceiver and joining a network; the oversized-payload
+rejection path can be smoke-tested with lora:tx of a >52-byte payload.
+User runs idf.py build. Update the Flaw 3 section in notes/design-flaws.md,
+move the steps to DONE.
 
 TODO: Design flaw F04 — mount/umount error contract and fd lifetime coupling
 mount_backend returns success regardless of backend result and backends never set

@@ -72,6 +72,7 @@ DRIVER_REGISTER_BEGIN(LORA,lora, 0,_lora_init,NULL);
 	DRIVER_REGISTER_ERROR(LORA, lora, InvalidBand, "invalid band for your location", LORA_ERR_INVALID_BAND);
 	DRIVER_REGISTER_ERROR(LORA, lora, NotAllowed, "not allowed", LORA_ERR_NOT_ALLOWED);
     DRIVER_REGISTER_ERROR(LORA, lora, InvalidFreq, "invalid frequency for your location", LORA_ERR_INVALID_FREQ);
+	DRIVER_REGISTER_ERROR(LORA, lora, TxRejected, "payload rejected: exceeds MAC frame size", LORA_ERR_TX_REJECTED);
 DRIVER_REGISTER_END(LORA,lora, 0,_lora_init,NULL);
 
 #define evLORA_INITED 	       	 ( 1 << 0 )
@@ -79,6 +80,7 @@ DRIVER_REGISTER_END(LORA,lora, 0,_lora_init,NULL);
 #define evLORA_JOIN_DENIED     	 ( 1 << 2 )
 #define evLORA_TX_COMPLETE    	 ( 1 << 3 )
 #define evLORA_ACK_NOT_RECEIVED  ( 1 << 4 )
+#define evLORA_TX_REJECTED        ( 1 << 5 )
 
 extern uint8_t flash_unique_id[8];
 
@@ -672,9 +674,14 @@ driver_error_t *lora_tx(int cnf, int port, const char *data) {
 	hal_lmic_tx(port, payload, payload_len, cnf);
 
 	// Wait for one of the expected events
-    EventBits_t uxBits = xEventGroupWaitBits(loraEvent, evLORA_TX_COMPLETE | evLORA_ACK_NOT_RECEIVED, pdTRUE, pdFALSE, portMAX_DELAY);
+    EventBits_t uxBits = xEventGroupWaitBits(loraEvent, evLORA_TX_COMPLETE | evLORA_ACK_NOT_RECEIVED | evLORA_TX_REJECTED, pdTRUE, pdFALSE, portMAX_DELAY);
+    if (uxBits & (evLORA_TX_REJECTED)) {
+        mtx_unlock(&lora_mtx);
+        return driver_error(LORA_DRIVER, LORA_ERR_TX_REJECTED, NULL);
+    }
+
     if (uxBits & (evLORA_TX_COMPLETE)) {
-	    mtx_unlock(&lora_mtx);   
+	    mtx_unlock(&lora_mtx);
 		return NULL;
     }
 
@@ -697,6 +704,15 @@ void lora_set_rx_callback(lora_rx *callback) {
     lora_rx_callback = callback;
 
     mtx_unlock(&rx_cb_mtx);
+}
+
+void lora_tx_rejected(void) {
+    // Called from the LMIC runloop when LMIC_setTxData2 rejected a TX
+    // command: wake lora_tx so it can report the failure instead of
+    // waiting forever on a TX-complete event that can never come.
+    if (loraEvent) {
+        xEventGroupSetBits(loraEvent, evLORA_TX_REJECTED);
+    }
 }
 
 // This functions are needed for the LMIC stack for pass

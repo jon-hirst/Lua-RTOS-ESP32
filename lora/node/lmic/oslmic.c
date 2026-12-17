@@ -33,7 +33,8 @@ extern void hal_lmic_command();
 // LMIC run loop, as a FreeRTOS task
 void *os_runloop(void *pvParameters);
 
-// Task handle for LMIC run loop
+// Task handle for LMIC run loop, set when the runloop starts: the DIO ISR
+// and hal_resume wake the runloop through its task notification.
 TaskHandle_t xRunLoop = NULL;
 
 // RUNTIME STATE
@@ -152,8 +153,12 @@ void os_setTimedCallback (osjob_t* job, ostime_t time, osjobcb_t cb) {
 
 // LMIC run loop, as a FreeRTOS task
 void *os_runloop(void *pvParameters) {
+	// Make the task handle findable by the DIO ISR and hal_resume
+	xRunLoop = xTaskGetCurrentTaskHandle();
+
 	for(;;) {
 	    osjob_t *j = NULL;
+	    int sleep_ok = 0;
 
 	    hal_disableIRQs();
 
@@ -169,16 +174,19 @@ void *os_runloop(void *pvParameters) {
 	        OS.scheduledjobs = j->next;
 	    }
 
-	    // Is there any command?
+	    // Nothing to run and nothing scheduled: safe to sleep. The test is
+	    // inside the critical section: the job lists must not be observed
+	    // unlocked by the only task that acts on the result.
+	    if ((j == NULL) && !OS.scheduledjobs) {
+	    	sleep_ok = 1;
+	    }
 
 	    hal_enableIRQs();
 
 	    if (j) { // run job callback
 	        j->func(j);
-	    } else {
-	    	if (!OS.scheduledjobs) {
-	    		hal_sleep();
-	    	}
+	    } else if (sleep_ok) {
+	    	hal_sleep();
 	    }
 	}
 
