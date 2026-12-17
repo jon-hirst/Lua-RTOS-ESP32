@@ -83,6 +83,11 @@ static long vfs_lfs_telldir(DIR *dirp);
 static struct list files;
 static lfs_t lfs;
 
+// 1 while the file system is mounted: open/opendir check it so that an
+// open racing a umount's teardown self-rejects instead of touching the
+// freed config/context (errno = ENOENT mirrors "no file system here").
+static uint8_t lfs_mounted = 0;
+
 struct vfs_lfs_context {
     const esp_partition_t *partition;
     struct mtx lock;
@@ -136,6 +141,11 @@ static int lfs_to_errno(int res) {
 static int vfs_lfs_open(const char *path, int flags, int mode) {
     int fd;
     int result;
+
+    if (!lfs_mounted) {
+        errno = ENOENT;
+        return -1;
+    }
 
     // Allocate new file
     vfs_file_t *file = calloc(1, sizeof(vfs_file_t));
@@ -500,6 +510,11 @@ static DIR* vfs_lfs_opendir(const char *name) {
 
     vfs_dir_t *dir;
 
+    if (!lfs_mounted) {
+        errno = ENOENT;
+        return NULL;
+    }
+
     dir = vfs_allocate_dir("lfs", name);
     if (!dir) {
         return NULL;
@@ -752,6 +767,7 @@ static struct lfs_config *lfs_config() {
     const esp_partition_t *partition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, LUA_RTOS_LFS_PART, NULL);
     if (!partition) {
         syslog(LOG_ERR, "lfs can't find a valid partition");
+        errno = ENODEV;
         return NULL;
     }
 
@@ -843,7 +859,17 @@ int vfs_lfs_mount(const char *target) {
         lstinit(&files, 0, LIST_DEFAULT);
 
         // Register the file system
-        ESP_ERROR_CHECK(esp_vfs_register("/lfs", &vfs, NULL));
+        if (esp_vfs_register("/lfs", &vfs, NULL) != ESP_OK) {
+            free(cfg);
+            free(ctx);
+
+            syslog(LOG_ERR, "lfs VFS registration error");
+            errno = EIO;
+
+            return -1;
+        }
+
+        lfs_mounted = 1;
 
         syslog(LOG_INFO, "lfs mounted on %s", target);
 
@@ -852,19 +878,42 @@ int vfs_lfs_mount(const char *target) {
         free(cfg);
         free(ctx);
 
-        syslog(LOG_INFO, "lfs mount error");
+        syslog(LOG_ERR, "lfs mount error");
+        errno = EIO;
     }
 
     return -1;
 }
 
 int vfs_lfs_umount(const char *target) {
+    if (!lfs_mounted) {
+        errno = EBUSY;
+        return -1;
+    }
+
+    // Mounted flag first: opens racing this umount self-reject
+    lfs_mounted = 0;
+
+    // Refuse while open files or directories live on the file system:
+    // freeing them here would leave the callers' fd wrappers dangling.
+    if (lstcount(&files) || vfs_dir_open_count("lfs")) {
+        lfs_mounted = 1;
+        errno = EBUSY;
+        syslog(LOG_WARNING, "lfs umount refused: file system is busy");
+        return -1;
+    }
+
+    // Serialize with any in-flight file operation before teardown
+    struct vfs_lfs_context *ctx = (struct vfs_lfs_context *)lfs.cfg->context;
+    mtx_lock(&ctx->lock);
+
     // Unmount
     lfs_umount(&lfs);
 
     // Free resources
     if (lfs.cfg) {
         if (lfs.cfg->context) {
+            mtx_unlock(&((struct vfs_lfs_context *)lfs.cfg->context)->lock);
             mtx_destroy(&((struct vfs_lfs_context *)lfs.cfg->context)->lock);
             free(lfs.cfg->context);
         }
@@ -872,10 +921,17 @@ int vfs_lfs_umount(const char *target) {
         free((struct lfs_config *)lfs.cfg);
     }
 
+    // Empty the file list (it is already idle: the busy check passed) so a
+    // stale fd after removal hits a clean EBADF instead of a freed mutex
     lstdestroy(&files, 1);
+    lstinit(&files, 0, LIST_DEFAULT);
 
     // Unregister vfs
-    esp_vfs_unregister("/lfs");
+    if (esp_vfs_unregister("/lfs") != ESP_OK) {
+        syslog(LOG_ERR, "lfs VFS unregister error");
+        errno = EIO;
+        return -1;
+    }
 
     syslog(LOG_INFO, "lfs unmounted");
 
@@ -884,7 +940,10 @@ int vfs_lfs_umount(const char *target) {
 
 int vfs_lfs_format(const char *target) {
     // Unmount first
-    vfs_lfs_umount(target);
+    if (vfs_lfs_umount(target) != 0) {
+        // Busy (or failed): must not erase a live file system
+        return -1;
+    }
 
     // Get configuration
     struct lfs_config *cfg = lfs_config();
@@ -903,6 +962,7 @@ int vfs_lfs_format(const char *target) {
     // Free resources
     if (lfs.cfg) {
         if (lfs.cfg->context) {
+            mtx_destroy(&((struct vfs_lfs_context *)lfs.cfg->context)->lock);
             free(lfs.cfg->context);
         }
 
@@ -910,8 +970,11 @@ int vfs_lfs_format(const char *target) {
     }
 
     if (err == LFS_ERR_OK) {
-        // Mount again
-        vfs_lfs_mount(target);
+        // Mount again; failure must reach the caller, not look like a
+        // successful format left on an unmounted file system
+        if (vfs_lfs_mount(target) != 0) {
+            return -1;
+        }
     }
 
     return (err == LFS_ERR_OK) ? 0 : -1;

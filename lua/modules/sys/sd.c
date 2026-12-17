@@ -56,14 +56,20 @@
 #include "driver/sdmmc_defs.h"
 
 #include <vfs/vfs.h>
+#include <sys/mount.h>
+#include <errno.h>
+#include <string.h>
 
 #define SD_DEFAULT_PATH "/sd"
 
 /* sd.mount([path]) */
 static int lsd_mount(lua_State *L) {
     const char *path = luaL_optstring(L, 1, SD_DEFAULT_PATH);
-    if (vfs_fat_mount(path) != 0) {
-        return luaL_error(L, "sd: mount failed on %s", path);
+
+    /* Through the mount framework, so the logical mount table agrees with
+     * the physical VFS registration (which is fixed to "/fat") */
+    if (mount(path, "fat") != 0) {
+        return luaL_error(L, "sd: mount failed on %s (%s)", path, strerror(errno));
     }
     return 0;
 }
@@ -71,8 +77,9 @@ static int lsd_mount(lua_State *L) {
 /* sd.umount([path]) */
 static int lsd_umount(lua_State *L) {
     const char *path = luaL_optstring(L, 1, SD_DEFAULT_PATH);
-    if (vfs_fat_umount(path) != 0) {
-        return luaL_error(L, "sd: umount failed on %s", path);
+
+    if (umount(path) != 0) {
+        return luaL_error(L, "sd: umount failed on %s (%s)", path, strerror(errno));
     }
     return 0;
 }

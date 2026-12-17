@@ -81,6 +81,10 @@ static off_t vfs_ramfs_lseek(int fd, off_t size, int mode);
 static int vfs_ramfs_access(const char *path, int amode);
 
 static struct list files;
+
+// 1 while the file system is mounted: open/opendir check it so that an
+// open racing a umount's teardown self-rejects.
+static uint8_t ramfs_mounted = 0;
 static ramfs_t fs;
 
 /*
@@ -125,6 +129,11 @@ static int ramfs_to_errno(int res) {
 static int vfs_ramfs_open(const char *path, int flags, int mode) {
     int fd;
     int result;
+
+    if (!ramfs_mounted) {
+        errno = ENOENT;
+        return -1;
+    }
 
     // Allocate new file
     vfs_file_t *file = calloc(1, sizeof(vfs_file_t));
@@ -394,6 +403,11 @@ static int vfs_ramfs_rename(const char *src, const char *dst) {
 static DIR* vfs_ramfs_opendir(const char *name) {
     int result;
 
+    if (!ramfs_mounted) {
+        errno = ENOENT;
+        return NULL;
+    }
+
     vfs_dir_t *dir = vfs_allocate_dir("ramfs", name);
     if (!dir) {
         return NULL;
@@ -591,21 +605,61 @@ int vfs_ramfs_mount(const char *target) {
         lstinit(&files, 0, LIST_DEFAULT);
 
         // Register the file system
-        ESP_ERROR_CHECK(esp_vfs_register("/ramfs", &vfs, NULL));
+        if (esp_vfs_register("/ramfs", &vfs, NULL) != ESP_OK) {
+            ramfs_umount(&fs);
+
+            syslog(LOG_ERR, "ramfs VFS registration error");
+            errno = EIO;
+
+            return -1;
+        }
+
+        ramfs_mounted = 1;
 
         syslog(LOG_INFO, "ramfs mounted on %s", target);
 
         return 0;
     } else {
-        syslog(LOG_INFO, "ramfs mount error");
+        syslog(LOG_ERR, "ramfs mount error");
+        errno = EIO;
     }
 
     return -1;
 }
 
 int vfs_ramfs_umount(const char *target) {
-	ramfs_umount(&fs);
-	esp_vfs_unregister("/ramfs");
+    if (!ramfs_mounted) {
+        errno = EBUSY;
+        return -1;
+    }
+
+    // Mounted flag first: opens racing this umount self-reject
+    ramfs_mounted = 0;
+
+    // Refuse while open files or directories live on the file system
+    if (lstcount(&files) || vfs_dir_open_count("ramfs")) {
+        ramfs_mounted = 1;
+        errno = EBUSY;
+        syslog(LOG_WARNING, "ramfs umount refused: file system is busy");
+        return -1;
+    }
+
+    // Empty the file list, so a stale fd after removal hits a clean EBADF
+    lstdestroy(&files, 1);
+    lstinit(&files, 0, LIST_DEFAULT);
+
+    if (ramfs_umount(&fs) != RAMFS_ERR_OK) {
+        syslog(LOG_ERR, "ramfs umount error");
+        errno = EIO;
+        return -1;
+    }
+
+    // Unregister vfs
+    if (esp_vfs_unregister("/ramfs") != ESP_OK) {
+        syslog(LOG_ERR, "ramfs VFS unregister error");
+        errno = EIO;
+        return -1;
+    }
 
     syslog(LOG_INFO, "ramfs unmounted");
 
@@ -613,8 +667,13 @@ int vfs_ramfs_umount(const char *target) {
 }
 
 int vfs_ramfs_format(const char *target) {
-    vfs_ramfs_umount(target);
-    vfs_ramfs_mount(target);
+    if (vfs_ramfs_umount(target) != 0) {
+        // Busy (or failed): must not erase a live file system
+        return -1;
+    }
+    if (vfs_ramfs_mount(target) != 0) {
+        return -1;
+    }
 
     return 0;
 }

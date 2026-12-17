@@ -80,6 +80,8 @@ extern const struct mount_pt mountps[];
 #define MAX(a,b) (((a)>(b))?(a):(b))
 #endif
 
+static void vfs_dir_count_bump(const char *vfs, int delta);
+
 vfs_dir_t *vfs_allocate_dir(const char *vfs, const char *name) {
     // Allocate directory
     vfs_dir_t *dir = calloc(1, sizeof(vfs_dir_t));
@@ -87,6 +89,13 @@ vfs_dir_t *vfs_allocate_dir(const char *vfs, const char *name) {
         errno = ENOMEM;
         return NULL;
     }
+
+    // Open-directory bookkeeping: a backend umount refuses with EBUSY while
+    // directories are still open on the file system (advisory, see the
+    // design note for the uncounted windows). 'vfs' is a string literal
+    // from the backend, safe to hold as a pointer.
+    dir->vfs = vfs;
+    vfs_dir_count_bump(vfs, 1);
 
     // If the directory is the root folder, and the file system is the root
     // file system, fill the mount pointer to read the mount points in the
@@ -161,11 +170,45 @@ vfs_dir_t *vfs_allocate_dir(const char *vfs, const char *name) {
 
 void vfs_free_dir(vfs_dir_t *dir) {
     if (dir) {
+        vfs_dir_count_bump(dir->vfs, -1);
+
         if (dir->path) free(dir->path);
         if (dir->fs_dir) free(dir->fs_dir);
         if (dir->fs_info) free(dir->fs_info);
         free(dir);
     }
+}
+
+/*
+ * Open-directory counts per backend name. Advisory (unlocked): the typical
+ * umount sequence checks it with no dir operations in flight; a count
+ * racing a dirent operation errs conservatively (umount is refused, never
+ * wrongly allowed to free a busy file system).
+ */
+static volatile int _vfs_dir_counts[5] = {0, 0, 0, 0, 0};
+static const char *_vfs_dir_names[5] = {"fat", "lfs", "ramfs", "romfs", "spiffs"};
+
+static void vfs_dir_count_bump(const char *vfs, int delta) {
+    int i;
+
+    for (i = 0; i < 5; i++) {
+        if (strcmp(_vfs_dir_names[i], vfs) == 0) {
+            _vfs_dir_counts[i] += delta;
+            return;
+        }
+    }
+}
+
+int vfs_dir_open_count(const char *vfs) {
+    int i;
+
+    for (i = 0; i < 5; i++) {
+        if (strcmp(_vfs_dir_names[i], vfs) == 0) {
+            return _vfs_dir_counts[i];
+        }
+    }
+
+    return 0;
 }
 
 vfs_fd_local_storage_t *vfs_create_fd_local_storage(int num) {

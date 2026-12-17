@@ -620,7 +620,9 @@ int os_format(lua_State *L) {
             if ((response == 'y') || (response == 'Y')) {
                 printf("Formatting %s as %s file system ...\r\n", path, mountp->fs);
 
-                mountp->format(path);
+                if (mountp->format(path) != 0) {
+                    printf("Format failed (%s)\r\n", strerror(errno));
+                }
             } else {
                 printf("Formatting canceled\r\n");
             }

@@ -69,6 +69,7 @@ typedef struct {
     char *path;
     struct dirent ent;
     const struct mount_pt *mount;
+    const char *vfs;   // backend name ("lfs", ...), for open-dir bookkeeping
 } vfs_dir_t;
 
 typedef struct {
@@ -124,4 +125,5 @@ int vfs_generic_select(vfs_fd_local_storage_t *local_storage, vfs_has_bytes has_
 
 vfs_dir_t *vfs_allocate_dir(const char *vfs, const char *name);
 void vfs_free_dir(vfs_dir_t *dir);
+int vfs_dir_open_count(const char *vfs);
 vfs_fd_local_storage_t *vfs_create_fd_local_storage(int num);

@@ -121,6 +121,32 @@ the F10 one-event-queue rule.
   `esp_vfs_register` path while FAT registers at the logical target it receives
   (`fat.c:196-198`) — FAT mounts are broken by the mismatch.
 
+**Fixed (F04)** — (1) `mount()`/`umount()` in `sys/sys/mount.c` enforce the
+contract: a missing backend or a backend failure returns −1 with errno
+(EINVAL / the backend's errno or EIO) and leaves the mount table unchanged;
+`umount()` passes the normalized path and only releases the mount point on a
+zero backend return; `os_format` reports the format result. All backends set
+errno on their failure paths. (2) Reference counting + "fs busy": `lstcount()`
+(sys/sys/list.c) counts live fd wrappers per backend, a per-backend
+open-directory counter lives in `sys/vfs/vfs.c` (`vfs_dir_open_count`), and
+lfs/ramfs/romfs/spiffs umount refuse with `errno=EBUSY` while either is
+nonzero. Teardown additionally: a per-backend mounted flag — cleared first
+thing in umount and gated at the top of open/opendir — makes opens racing the
+teardown self-reject instead of touching freed state, and the files list is
+destroyed and re-initialised empty so a stale fd after removal returns a
+clean EBADF instead of hitting a freed list mutex. Formats propagate the
+umount/umount+remount results (busy refuses the erase) and esp_vfs_register/
+unregister results are checked instead of `ESP_ERROR_CHECK`-abort or ignored.
+(3) FAT now holds the invariant: fixed `FAT_PHYSICAL_PATH "/fat"` registration
+(`fat.c`), with umount/format/fsstat addressed by the stored physical path,
+and `sd.c`'s bind-level `sd:mount/umount` go through `mount()/umount()` so
+the framework's logical table and the physical registration can no longer
+diverge. Remaining gaps, documented honestly: fd operations already in flight
+across a umount's teardown, or an open/close racing the busy check exactly,
+are outside a wait-drain policy (F05 scope); and the IDF-managed fd table
+behind FAT cannot be counted without IDF-private APIs, so FAT umount has no
+fs-busy rejection.
+
 ## 5. No teardown/lifecycle convention anywhere
 
 The driver framework has `setup`/`DRIVER_REGISTER` but no teardown phase:

@@ -720,7 +720,25 @@ int mount(const char *target, const char *fs) {
             }
 
             mount->mounted = 1;
-    		}
+        } else {
+            // Backend mount failed: report the backend's errno, or a
+            // generic I/O error if it did not set one
+            if (errno == 0) {
+                errno = EIO;
+            }
+
+            free(npath);
+            mtx_unlock(&mtx);
+            return -1;
+        }
+    } else {
+        // No backend function: not mountable at all
+        free(npath);
+
+        mtx_unlock(&mtx);
+
+        errno = EINVAL;
+        return -1;
     }
 
 	free(npath);
@@ -789,7 +807,18 @@ int umount(const char *target) {
 
     if (mount->mounted) {
     		if (mount->umount) {
-        		mount->umount(target);
+        		// Backend must succeed: only then is the mount point
+        		// released. On failure it has left the file system in place.
+        		if (mount->umount(npath) != 0) {
+            		if (errno == 0) {
+                		errno = EIO;
+            		}
+
+            		free(npath);
+            		mtx_unlock(&mtx);
+            		return -1;
+        		}
+
         		mount->mounted = 0;
 
         		free(mount->fpath);

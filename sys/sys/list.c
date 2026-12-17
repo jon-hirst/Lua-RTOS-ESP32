@@ -384,6 +384,31 @@ int lstnext(struct list *list, int index) {
     return res;
 }
 
+/*
+ * Number of live (non-deleted) entries in the list, 0 for a list that was
+ * never initialised. Locked by the list's own mutex.
+ */
+int lstcount(struct list *list) {
+    int count = 0;
+    int index;
+
+    if (!list->init) return 0;
+
+    mtx_lock(&list->mutex);
+
+    if (list->flags & LIST_DEFAULT) {
+        for(index=0;index < list->indexes;index++) {
+            if (!list->index[index].deleted) {
+                count++;
+            }
+        }
+    }
+
+    mtx_unlock(&list->mutex);
+
+    return count;
+}
+
 void lstdestroy(struct list *list, int items) {
     int index;
 

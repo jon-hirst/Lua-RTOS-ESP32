@@ -79,6 +79,7 @@ int lstremovec(struct list *list, int index, int destroy, bool compact);
 int lstfirst(struct list *list);
 int lstlast(struct list *list);
 int lstnext(struct list *list, int index);
+int lstcount(struct list *list);
 void lstdestroy(struct list *list, int items);
 
 #endif	/* _LIST_H */

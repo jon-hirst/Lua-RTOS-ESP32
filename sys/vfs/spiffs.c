@@ -96,6 +96,10 @@ static int vfs_spiffs_access(const char *path, int amode);
 static spiffs fs;
 static struct list files;
 
+// 1 while the file system is mounted: open/opendir check it so that an
+// open racing a umount's teardown self-rejects.
+static uint8_t spiffs_mounted = 0;
+
 static u8_t *my_spiffs_work_buf = NULL;
 static u8_t *my_spiffs_fds = NULL;
 static u8_t *my_spiffs_cache = NULL;
@@ -347,6 +351,11 @@ static int vfs_spiffs_traverse(const char *pathp, int *pis_dir, int *filenum, in
 static int vfs_spiffs_open(const char *path, int flags, int mode) {
     char npath[PATH_MAX + 1];
     int fd, result = 0;
+
+    if (!spiffs_mounted) {
+        errno = ENOENT;
+        return -1;
+    }
 
     // Allocate new file
     vfs_file_t *file = calloc(1, sizeof(vfs_file_t));
@@ -821,6 +830,11 @@ static int vfs_spiffs_rename(const char *src, const char *dst) {
 static DIR* vfs_spiffs_opendir(const char* name) {
     int is_dir;
 
+    if (!spiffs_mounted) {
+        errno = ENOENT;
+        return NULL;
+    }
+
     vfs_dir_t *dir = vfs_allocate_dir("spiffs", name);
     if (!dir) {
         return NULL;
@@ -1275,7 +1289,17 @@ int vfs_spiffs_mount(const char *target) {
 
     lstinit(&files, 0, LIST_DEFAULT);
 
-    ESP_ERROR_CHECK(esp_vfs_register("/spiffs", &vfs, NULL));
+    if (esp_vfs_register("/spiffs", &vfs, NULL) != ESP_OK) {
+        syslog(LOG_ERR, "spiffs VFS registration error");
+
+        SPIFFS_unmount(&fs);
+        vfs_spiffs_free_resources();
+        errno = EIO;
+
+        return -1;
+    }
+
+    spiffs_mounted = 1;
 
     syslog(LOG_INFO, "spiffs mounted on %s", target);
 
@@ -1283,7 +1307,34 @@ int vfs_spiffs_mount(const char *target) {
 }
 
 int vfs_spiffs_umount(const char *target) {
-    esp_vfs_unregister("/spiffs");
+    // Mounted flag first: opens racing this umount self-reject. The
+    // internal mount-failure call sites reach here with the flag still 0
+    // and no registered VFS (below).
+    uint8_t was_mounted = spiffs_mounted;
+    spiffs_mounted = 0;
+
+    if (was_mounted) {
+        // Refuse while open files or directories live on the file system
+        if (lstcount(&files) || vfs_dir_open_count("spiffs")) {
+            spiffs_mounted = 1;
+            errno = EBUSY;
+            syslog(LOG_WARNING, "spiffs umount refused: file system is busy");
+            return -1;
+        }
+
+        // Empty the file list, so a stale fd after removal hits a clean
+        // EBADF instead of a freed list state
+        lstdestroy(&files, 1);
+        lstinit(&files, 0, LIST_DEFAULT);
+
+        // Unregister vfs
+        if (esp_vfs_unregister("/spiffs") != ESP_OK) {
+            syslog(LOG_ERR, "spiffs VFS unregister error");
+            errno = EIO;
+            return -1;
+        }
+    }
+
     SPIFFS_unmount(&fs);
 
     vfs_spiffs_free_resources();
@@ -1294,7 +1345,10 @@ int vfs_spiffs_umount(const char *target) {
 }
 
 int vfs_spiffs_format(const char *target) {
-    vfs_spiffs_umount(target);
+    if (vfs_spiffs_umount(target) != 0) {
+        // Busy (or failed): must not erase a live file system
+        return -1;
+    }
 
     mtx_init(&vfs_data.mtx, NULL, NULL, 0);
 
@@ -1306,7 +1360,10 @@ int vfs_spiffs_format(const char *target) {
 
     mtx_destroy(&vfs_data.mtx);
 
-    vfs_spiffs_mount(target);
+    if (vfs_spiffs_mount(target) != 0) {
+        syslog(LOG_ERR, "spiffs format error: can't mount again");
+        return -1;
+    }
 
     syslog(LOG_INFO, "spiffs creating root folder");
 

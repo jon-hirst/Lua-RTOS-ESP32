@@ -79,6 +79,10 @@ static off_t vfs_romfs_lseek(int fd, off_t size, int mode);
 static int vfs_romfs_access(const char *path, int amode);
 
 static struct list files;
+
+// 1 while the file system is mounted: open/opendir check it so that an
+// open racing a umount's teardown self-rejects.
+static uint8_t romfs_mounted = 0;
 static romfs_t fs;
 
 extern uint8_t _romfs_start[];
@@ -125,6 +129,11 @@ static int romfs_to_errno(int res) {
 static int vfs_romfs_open(const char *path, int flags, int mode) {
     int fd;
     int result;
+
+    if (!romfs_mounted) {
+        errno = ENOENT;
+        return -1;
+    }
 
     // Allocate new file
     vfs_file_t *file = calloc(1, sizeof(vfs_file_t));
@@ -400,6 +409,11 @@ static int vfs_romfs_rename(const char *src, const char *dst) {
 static DIR* vfs_romfs_opendir(const char *name) {
     int result;
 
+    if (!romfs_mounted) {
+        errno = ENOENT;
+        return NULL;
+    }
+
     vfs_dir_t *dir = vfs_allocate_dir("romfs", name);
     if (!dir) {
         return NULL;
@@ -553,22 +567,63 @@ int vfs_romfs_mount(const char *target) {
 
     if ((res = romfs_mount(&fs, &config)) == ROMFS_ERR_OK) {
         lstinit(&files, 0, LIST_DEFAULT);
-        syslog(LOG_INFO, "romfs mounted on %s", target);
 
         // Register the file system
-        ESP_ERROR_CHECK(esp_vfs_register("/romfs", &vfs, NULL));
+        if (esp_vfs_register("/romfs", &vfs, NULL) != ESP_OK) {
+            romfs_umount(&fs);
+
+            syslog(LOG_ERR, "romfs VFS registration error");
+            errno = EIO;
+
+            return -1;
+        }
+
+        romfs_mounted = 1;
+
+        syslog(LOG_INFO, "romfs mounted on %s", target);
 
         return 0;
     } else {
         syslog(LOG_ERR, "romfs mount error");
+        errno = EIO;
     }
 
     return -1;
 }
 
 int vfs_romfs_umount(const char *target) {
-	romfs_umount(&fs);
-	esp_vfs_unregister("/romfs");
+    if (!romfs_mounted) {
+        errno = EBUSY;
+        return -1;
+    }
+
+    // Mounted flag first: opens racing this umount self-reject
+    romfs_mounted = 0;
+
+    // Refuse while open files or directories live on the file system
+    if (lstcount(&files) || vfs_dir_open_count("romfs")) {
+        romfs_mounted = 1;
+        errno = EBUSY;
+        syslog(LOG_WARNING, "romfs umount refused: file system is busy");
+        return -1;
+    }
+
+    // Empty the file list, so a stale fd after removal hits a clean EBADF
+    lstdestroy(&files, 1);
+    lstinit(&files, 0, LIST_DEFAULT);
+
+    if (romfs_umount(&fs) != ROMFS_ERR_OK) {
+        syslog(LOG_ERR, "romfs umount error");
+        errno = EIO;
+        return -1;
+    }
+
+    // Unregister vfs
+    if (esp_vfs_unregister("/romfs") != ESP_OK) {
+        syslog(LOG_ERR, "romfs VFS unregister error");
+        errno = EIO;
+        return -1;
+    }
 
     syslog(LOG_INFO, "romfs unmounted");
 

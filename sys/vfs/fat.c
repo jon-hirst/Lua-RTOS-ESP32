@@ -48,6 +48,8 @@
 #if (CONFIG_SD_CARD_MMC || CONFIG_SD_CARD_SPI) && CONFIG_LUA_RTOS_USE_FAT
 
 #include <stdio.h>
+#include <errno.h>
+#include <string.h>
 
 #include "esp_vfs.h"
 #include "esp_err.h"
@@ -72,15 +74,27 @@
 static sdmmc_card_t *s_card = NULL;
 static char s_mount_path[32] = {0};
 
+/*
+ * The physical VFS path is fixed to the file system's name ("/fat"): the
+ * logical mount layer resolves every opened path to /<fsname>/<rest>, so a
+ * VFS registered at the logical mount point (e.g. /sd) would never receive
+ * an open. Mount at /<fsname>, like every other backend, and keep
+ * s_mount_path for the unmount/format/fsstat operations, which are
+ * path-addressed by the IDF FAT layer.
+ */
+#define FAT_PHYSICAL_PATH "/fat"
+
 int vfs_fat_mount(const char *target) {
 #if CONFIG_SD_CARD_SPI
     spi_bus_t *spi_bus = get_spi_info();
 
 #if CONFIG_LUA_RTOS_USE_HARDWARE_LOCKS
     if (spi_lock_bus_resources(CONFIG_LUA_RTOS_SD_SPI, DRIVER_ALL_FLAGS)) {
+        errno = EIO;
         return -1;
     }
     if (driver_lock(SYSTEM_DRIVER, 0, GPIO_DRIVER, CONFIG_LUA_RTOS_SD_CS, DRIVER_ALL_FLAGS, "SD Card - CS")) {
+        errno = EIO;
         return -1;
     }
 #endif
@@ -110,12 +124,15 @@ int vfs_fat_mount(const char *target) {
 
 #if CONFIG_LUA_RTOS_USE_HARDWARE_LOCKS
     if (driver_lock(SYSTEM_DRIVER, 0, GPIO_DRIVER, 15, DRIVER_ALL_FLAGS, "SD Card - CMD")) {
+        errno = EIO;
         return -1;
     }
     if (driver_lock(SYSTEM_DRIVER, 0, GPIO_DRIVER, 14, DRIVER_ALL_FLAGS, "SD Card - CLK")) {
+        errno = EIO;
         return -1;
     }
     if (driver_lock(SYSTEM_DRIVER, 0, GPIO_DRIVER, 2, DRIVER_ALL_FLAGS, "SD Card - DAT0")) {
+        errno = EIO;
         return -1;
     }
 #endif
@@ -139,12 +156,15 @@ int vfs_fat_mount(const char *target) {
 
 #if CONFIG_LUA_RTOS_USE_HARDWARE_LOCKS
     if (driver_lock(SYSTEM_DRIVER, 0, GPIO_DRIVER, 4, DRIVER_ALL_FLAGS, "SD Card - DAT1")) {
+        errno = EIO;
         return -1;
     }
     if (driver_lock(SYSTEM_DRIVER, 0, GPIO_DRIVER, 12, DRIVER_ALL_FLAGS, "SD Card - DAT2")) {
+        errno = EIO;
         return -1;
     }
     if (driver_lock(SYSTEM_DRIVER, 0, GPIO_DRIVER, 13, DRIVER_ALL_FLAGS, "SD Card - DAT3")) {
+        errno = EIO;
         return -1;
     }
 #endif
@@ -152,12 +172,14 @@ int vfs_fat_mount(const char *target) {
 
 #if CONFIG_LUA_RTOS_MCC_CD != -1
     if (driver_lock(SYSTEM_DRIVER, 0, GPIO_DRIVER, CONFIG_LUA_RTOS_MCC_CD, DRIVER_ALL_FLAGS, "SD Card - CD")) {
+        errno = EIO;
         return -1;
     }
 #endif
 
 #if CONFIG_LUA_RTOS_MCC_WP != -1
     if (driver_lock(SYSTEM_DRIVER, 0, GPIO_DRIVER, CONFIG_LUA_RTOS_MCC_WP, DRIVER_ALL_FLAGS, "SD Card - WP")) {
+        errno = EIO;
         return -1;
     }
 #endif
@@ -184,16 +206,17 @@ int vfs_fat_mount(const char *target) {
 
     esp_err_t ret;
 #if CONFIG_SD_CARD_SPI
-    ret = esp_vfs_fat_sdspi_mount(target, &host, &slot_config, &mount_config, &s_card);
+    ret = esp_vfs_fat_sdspi_mount(FAT_PHYSICAL_PATH, &host, &slot_config, &mount_config, &s_card);
 #else
-    ret = esp_vfs_fat_sdmmc_mount(target, &host, &slot_config, &mount_config, &s_card);
+    ret = esp_vfs_fat_sdmmc_mount(FAT_PHYSICAL_PATH, &host, &slot_config, &mount_config, &s_card);
 #endif
     if (ret != ESP_OK) {
-        syslog(LOG_ERR, "fat can't mount on %s (error 0x%x)", target, ret);
+        syslog(LOG_ERR, "fat can't mount on %s (error 0x%x)", FAT_PHYSICAL_PATH, ret);
+        errno = EIO;
         return -1;
     }
 
-    snprintf(s_mount_path, sizeof(s_mount_path), "%s", target);
+    snprintf(s_mount_path, sizeof(s_mount_path), "%s", FAT_PHYSICAL_PATH);
 
     syslog(LOG_INFO, "sd name %s", s_card->cid.name);
     syslog(LOG_INFO, "sd type %s", (s_card->ocr & SD_OCR_SDHC_CAP) ? "SDHC/SDXC" : "SDSC");
@@ -212,11 +235,20 @@ int vfs_fat_mount(const char *target) {
 }
 
 int vfs_fat_umount(const char *target) {
-    if (s_card) {
-        esp_vfs_fat_sdcard_unmount(target, s_card);
-        s_card = NULL;
+    if (!s_card || !s_mount_path[0]) {
+        errno = EBUSY;
+        return -1;
     }
+
+    esp_err_t ret = esp_vfs_fat_sdcard_unmount(s_mount_path, s_card);
+    s_card = NULL;
     s_mount_path[0] = '\0';
+
+    if (ret != ESP_OK) {
+        syslog(LOG_ERR, "fat umount failed on %s (error 0x%x)", FAT_PHYSICAL_PATH, ret);
+        errno = EIO;
+        return -1;
+    }
 
 #if CONFIG_LUA_RTOS_USE_HARDWARE_LOCKS
 #if CONFIG_SD_CARD_SPI
@@ -261,20 +293,27 @@ int vfs_fat_format(const char *target) {
         }
     }
 
-    esp_err_t ret = esp_vfs_fat_sdcard_format(target, s_card);
+    /* Format is addressed by the physical mount path */
+    esp_err_t ret = esp_vfs_fat_sdcard_format(s_mount_path, s_card);
     if (ret != ESP_OK) {
-        syslog(LOG_ERR, "fat format failed on %s (error 0x%x)", target, ret);
+        syslog(LOG_ERR, "fat format failed on %s (error 0x%x)", s_mount_path, ret);
+        errno = EIO;
         return -1;
     }
 
-    syslog(LOG_INFO, "fat formatted on %s", target);
+    syslog(LOG_INFO, "fat formatted on %s", s_mount_path);
     return 0;
 }
 
 int vfs_fat_fsstat(const char *target, uint32_t *total, uint32_t *used) {
+    if (!s_card || !s_mount_path[0]) {
+        errno = EBUSY;
+        return -1;
+    }
+
     DWORD nclst = 0;
     FATFS *fs = NULL;
-    FRESULT err = f_getfree(target, &nclst, &fs);
+    FRESULT err = f_getfree(s_mount_path, &nclst, &fs);
 
     if (err != FR_OK) {
         syslog(LOG_ERR, "fat get fs info of '%s' (%i)", target, err);

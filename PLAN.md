@@ -3565,12 +3565,150 @@ rejection path can be smoke-tested with lora:tx of a >52-byte payload.
 User runs idf.py build. Update the Flaw 3 section in notes/design-flaws.md,
 move the steps to DONE.
 
-TODO: Design flaw F04 — mount/umount error contract and fd lifetime coupling
+DONE: Design flaw F04 — mount/umount error contract and fd lifetime coupling
 mount_backend returns success regardless of backend result and backends never set
 errno; umount ignores backend return and clears mounted unconditionally; umount/
 format free the filesystem while open fds/dirs are still live (no reference
 counting, no "fs busy"); the undocumented "fs registered at /<fsname>" invariant
 is only sometimes held and FAT mounts are broken by the mismatch (Flaw 4).
+
+DONE: F04 step 1 — mount/umount error contract (sys/sys/mount.c, loslib_adds.inc)
+Carried out. mount(): a missing backend now returns -1/errno=EINVAL (today it
+silently returned 0), and a nonzero backend result returns -1 with the
+backend's errno, or EIO when the backend left errno untouched — with
+fpath/mounted untouched in both cases. umount(): passes the normalized npath
+(was the raw target), and on backend failure returns -1 keeping the mount
+point (mounted/fpath stay set), clearing state only on success. All backends
+are made to set errno on failure in steps 3–6, so the EIO fallback only fires
+for a backend that forgot. loslib_adds.inc os_format now reports
+mountp->format's failure with strerror(errno).
+mount(): a NULL backend or a nonzero backend result now returns -1 with errno
+(EINVAL for a missing backend, the backend's errno or EIO otherwise) and leaves
+fpath/mounted untouched — today a failed or missing backend silently returns
+0. umount(): pass the normalized npath to the backend (it passes the raw
+target), check the return and on failure return -1 leaving mounted/fpath set
+(today mounted is cleared unconditionally); on success behave as now.
+loslib_adds.inc os_format: report mountp->format's returned failure instead of
+discarding it.
+
+DONE: F04 step 2 — counting primitives: live fds and open directories (sys/sys/list.c, sys/vfs/vfs.c, sys/vfs/vfs.h)
+Carried out. sys/sys/list.c gained lstcount(): live (non-deleted) entry count
+under the list's own mutex, 0 for an uninitialised list. sys/vfs/vfs.h:
+vfs_dir_t gained a const char *vfs field (holds the backend's name literal)
+and vfs_dir_open_count() is declared. sys/vfs/vfs.c: vfs_allocate_dir records
+the backend name and bumps its per-backend open-dir counter (one slot each
+for fat/lfs/ramfs/romfs/spiffs); vfs_free_dir decrements before freeing, so
+the allocate-failure paths stay balanced; unlocked/advisory counting, with
+the umount side refusing on any nonzero count (errs conservative).
+lstcount(): number of live (non-deleted) entries, internally locked by the
+list mutex, 0 on an uninitialised list. vfs.c: per-backend open-directory
+counters bumped in vfs_allocate_dir and decremented in vfs_free_dir (the
+vfs name travels in a new const char *vfs field on vfs_dir_t, set from the
+caller's literal), with vfs_dir_open_count(name) as the read side.
+
+DONE: F04 step 3 — lfs: "fs busy" rejection, teardown under the context lock, errno (sys/vfs/lfs.c)
+Done as planned, with one addition: vfs_lfs_umount refuses upfront with
+errno=EBUSY when called on a not-mounted file system (protects the direct
+callers, e.g. format, from dereferencing a NULL cfg). The mounted flag gates
+vfs_lfs_open/vfs_lfs_opendir (self-reject with ENOENT on a racing teardown);
+the busy check (lstcount(&files) + vfs_dir_open_count("lfs") → EBUSY,
+flag restored) runs before the ctx->lock serialised teardown; the files
+list is destroyed and re-initialised empty so stale fds hit EBADF, not a
+freed mutex; esp_vfs_register/unregister are checked (EIO) and
+vfs_lfs_mount/vfs_lfs_format/lfs_config set errno (EIO/ENODEV) on failure.
+Known races documented in design-flaws.md at step 7.
+A static mounted flag, cleared first thing in umount and gated at the top of
+open/opendir, so opens racing teardown self-reject instead of dereferencing
+the freed config/context. umount refuses with errno=EBUSY while
+lstcount(&files) or the open-dir count is nonzero (the reference counting
+F04 asks for); with it idle, teardown runs under ctx->lock, the files list
+is destroyed and immediately re-initialised empty so stale fds get a clean
+EBADF instead of a freed-mutex crash, and cfg/context are freed as today.
+esp_vfs_register and esp_vfs_unregister failures return -1/errno instead of
+ESP_ERROR_CHECK abort / unconditional success. mount sets errno on failure;
+format propagates the umount result (EBUSY passes through). Known remaining
+race (documented in design-flaws.md): an fd operation already in flight at
+teardown, or open/close racing exactly at the count check, is outside a
+wait-drain policy — F05 scope.
+
+DONE: F04 step 4 — ramfs/romfs: same contract (sys/vfs/ramfs.c, sys/vfs/romfs.c)
+Carried out. Both backends: static mounted flag gating open/opendir (ENOENT
+on a racing teardown), upfront EBUSY when umount is called unmounted, fs-busy
+rejection (lstcount(&files) + the per-backend open-dir count, flag restored),
+files list destroyed and re-initialised empty for clean stale-fd EBADF,
+esp_vfs_register/unregister checked (EIO), mount-failure errno (EIO), and
+propagation: ramfs umount now destroys its files list on the way out
+(yesterday it leaked them) and ramfs_format propagates the
+umount/mount results instead of returning 0 unconditionally; romfs umount
+propagates romfs_umount's return.
+Same mounted flags, open/opendir gates, busy rejection (lstcount + dir
+count), errno on backend failures, register/unregister checks. ramfs umount
+additionally destroys its files list (today it never does) and re-initialises
+it empty for stale fds; ramfs_format propagates the umount/mount results;
+romfs umount propagates romfs_umount's return.
+
+DONE: F04 step 5 — spiffs: same contract (sys/vfs/spiffs.c)
+Carried out, plus the mount-failure call-site wrinkle: vfs_spiffs_umount is
+also called mid-mount when SPIFFS_open of the root folder fails, before the
+VFS is registered and with the flag still 0 — so the umount gates its
+refusal on "was mounted": with the flag set it checks fs-busy (lstcount +
+spiffs dir count), empties the files list for clean stale-fd EBADF, and
+checks esp_vfs_unregister (EIO); with the flag clear it only does the
+SPIFFS_unmount / free-resources teardown. The mounted flag gates open and
+opendir (ENOENT). vfs_spiffs_mount's esp_vfs_register is checked (frees the
+SPIFFS buffers first), and vfs_spiffs_format now propagates the umount
+result (busy passes through) and the re-mount result.
+Same mounted flag/gates/busy rejection; umount keeps its internal
+mount-failure call sites working (they run with the flag already 0 and an
+empty list); esp_vfs_register/unregister checked; format propagates the
+umount result (EBUSY passes through) before formatting.
+
+DONE: F04 step 6 — FAT: hold the /<fsname> physical-path invariant and route sd.c through the framework (sys/vfs/fat.c, lua/modules/sys/sd.c)
+Carried out. fat.c: FAT_PHYSICAL_PATH "/fat" — esp_vfs_fat_sdspi/
+sdmmc_mount now registers there (was: at the logical target, e.g. /sd, while
+the logical layer resolves opens to /fat/... so logically-opened files never
+reached the VFS — FAT mounts were simply broken); s_mount_path records the
+physical path and umount/format/fsstat address it (esp_vfs_fat_sdcard_
+unmount/format, f_getfree) instead of the logical target. errno=EIO on every
+failure path (added to all early lock/setup returns) and the umount/format/
+fsstat not-mounted cases return EBUSY; esp_vfs_fat_sdcard_unmount's esp_err_t
+is propagated as the return value. lua/modules/sys/sd.c: lsd_mount/lsd_umount
+go through mount(target, "fat") / umount(target) so the framework table and
+the physical registration agree (they called vfs_fat_mount/umount directly
+before, bypassing the mounted flag entirely); lsd error messages carry
+strerror(errno); sd.info/format keep their direct accessors. Known remaining
+gap (design-flaws.md): the IDF-managed fd table behind FAT can't be counted
+without IDF-private APIs, so fat umount has no fs-busy rejection.
+FAT is the broken case: vfs_fat_mount registers the VFS at the logical target
+it receives (e.g. /sd) while mount_get_fs_from_logical_path resolves every
+open to /<fsname> (e.g. /fat/a) — logically-opened files never reach the VFS.
+Fix: a fixed FAT_PHYSICAL_PATH "/fat" for esp_vfs_fat_sd*mount, with
+umount/format/fsstat using the stored physical s_mount_path; errno set on
+every failure and esp register failures surfaced. lua/modules/sys/sd.c's
+lsd_mount/lsd_umount call vfs_fat_mount/umount directly with the logical
+path, bypassing mount() and leaving the framework state and the physical
+registration out of sync — they go through mount(target, "fat") /
+umount(target). vfs_fat_umount propagates esp_vfs_fat_sdcard_unmount's
+esp_err_t. Known remaining gap (documented): the IDF fd table that backs
+FAT cannot be counted without IDF-private APIs, so fat umount has no
+fs-busy rejection — same class of issue for the IDF fd half of the other
+backends.
+
+DONE: F04 step 7 — compile check and close out
+The user ran idf.py build — passed, after one fix caught at compile time: the
+mounted flags used u1_t (an LMIC-only typedef from oslmic.h) in the vfs
+backends; replaced with uint8_t across lfs/ramfs/romfs/spiffs (uint8_t
+resolves via <vfs/vfs.h> → <stdint.h>). The Flaw 4 section in
+notes/design-flaws.md carries the full fix summary, including the honestly
+documented remaining gaps (in-flight fd ops across teardown and open/close
+racing the busy check are F05 wait-drain scope; the IDF-managed fd table
+behind FAT cannot be counted without IDF-private APIs, so FAT has no
+fs-busy rejection). All seven F04 steps closed. Compile-verified only;
+hardware-exercisable checks: mount/umount/format on lfs/spiffs/ramfs,
+an SD card for FAT (invariant now fixed), and luatool fs-busy refusal
+(umount with files open).
+User runs idf.py build. Update the Flaw 4 section in notes/design-flaws.md,
+move the steps to DONE.
 
 TODO: Design flaw F05 — teardown/lifecycle contract for drivers and servers
 Drivers are registered but never torn down (permanently held GPIO locks, displays
