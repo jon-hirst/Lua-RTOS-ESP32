@@ -115,12 +115,16 @@ static void *rcswitch_listen_thread(void *arg) {
                        RCSwitch_getReceivedProtocol(), RCSwitch_getReceivedDelay() );
 
       if (receive_callback != NULL) {
+        // Entry under the VM lock; the receive_callback overwrite race
+        // on a second listen (F23) is a separate flaw.
+        luaS_callback_lock(receive_callback);
         lua_State *state = luaS_callback_state(receive_callback);
         lua_pushinteger(state, RCSwitch_getReceivedValue());
         lua_pushinteger(state, RCSwitch_getReceivedBitlength());
         lua_pushinteger(state, RCSwitch_getReceivedProtocol());
         lua_pushinteger(state, RCSwitch_getReceivedDelay());
         luaS_callback_call(receive_callback, 4);
+        luaS_callback_unlock(receive_callback);
       }
       else {
         syslog(LOG_ERR, "rcswitch: cannot call lua, callback is empty");

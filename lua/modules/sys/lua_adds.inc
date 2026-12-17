@@ -64,30 +64,89 @@ extern void luaos_open_modules (lua_State *L);
 extern int threadInited;
 
 #if CONFIG_LUA_RTOS_LUA_USE_LOCKS && !CONFIG_LUA_RTOS_LUA_USE_JIT_BYTECODE_OPTIMIZER
-#include <pthread.h>
+#include "lstate.h"  /* struct lua_State: vm_lock_depth hold-count accounting */
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
 
-pthread_mutex_t lua_mutex = PTHREAD_MUTEX_INITIALIZER;
+/*
+ * The project VM lock: one global FreeRTOS recursive mutex.
+ *
+ *  - Task identity: the kernel keeps the owner and the recursion count;
+ *    nested calls from the holding task re-enter, other tasks block.
+ *  - Priority inheritance protects the Lua task from a low-priority owner
+ *    in a long C region.
+ *  - Never call LuaLock/LuaUnlock from ISR context; ISR-origin Lua events
+ *    go through their own deferred task.
+ *
+ * C-core lock points (llimits.h lua_lock/lua_unlock) and common-side
+ * remapped call sites route here. L->vm_lock_depth tracks holds per
+ * lua_State and is restored by luaD_pcall/lua_resume across error
+ * longjmps. */
+static SemaphoreHandle_t vm_mutex = NULL;
 
 void LuaLockInit(lua_State *L) {
-    pthread_mutexattr_t attr;
+    (void)L;
 
-    pthread_mutexattr_init(&attr);
-    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
-
-    pthread_mutex_init(&lua_mutex, &attr);
+    /* Re-entry (VM restart) keeps the existing lock: restart is only safe
+     * when no task still holds it (see LuaStopAllThreadsAndClose). */
+    if (vm_mutex == NULL)
+        vm_mutex = xSemaphoreCreateRecursiveMutex();
 }
 
 void LuaLock(lua_State *L) {
-    pthread_mutex_lock(&lua_mutex);
+    (void)L;
+    xSemaphoreTakeRecursive(vm_mutex, portMAX_DELAY);
+    L->vm_lock_depth++;
 }
 
 void LuaUnlock(lua_State *L) {
-    pthread_mutex_unlock(&lua_mutex);
+    (void)L;
+    L->vm_lock_depth--;
+    xSemaphoreGiveRecursive(vm_mutex);
+}
+
+/*
+ * Release every VM-lock hold this task owns for the duration of a blocking
+ * primitive, and re-acquire them after. Call ONLY at GC-consistent points
+ * (inside a C binding, at a call boundary): while parked, other tasks may
+ * run Lua and the GC. Never suspend while holding a foreign C lock, and
+ * never wait on the VM lock while holding one — tasks that run Lua under a
+ * library mutex must copy the payload and dispatch instead.
+ */
+int LuaSuspendVM(lua_State *L) {
+    int depth = L->vm_lock_depth;
+
+    while (L->vm_lock_depth > 0)
+        LuaUnlock(L);
+
+    return depth;
+}
+
+void LuaResumeVM(lua_State *L, int depth) {
+    while (L->vm_lock_depth < depth)
+        LuaLock(L);
+}
+
+/* 1 if the global VM lock is currently owned by 'task'. Used by the
+ * cooperative thread-stop: a task may be deleted only when it is parked,
+ * i.e. not the owner of the VM lock. */
+int LuaLockOwnedByTask(void *task) {
+    return (vm_mutex != NULL) &&
+           (xSemaphoreGetMutexHolder(vm_mutex) == (TaskHandle_t)task);
+}
+
+/* Release one hold of the VM lock without a state: only for VM shutdown,
+ * where lua_close has already freed the locking task's lua_State. */
+void LuaUnlockNoState(void) {
+    xSemaphoreGiveRecursive(vm_mutex);
 }
 #else
 #define LuaLockInit(L)
 #define LuaLock(L)
 #define LuaUnlock(L)
+#define LuaSuspendVM(L)   (0)
+#define LuaResumeVM(L,d)  ((void)0)
 #endif
 
 static void get_prompt (lua_State *L, int firstline, char *path) {
@@ -262,6 +321,8 @@ static int luaos_pmain (lua_State *L) {
 //
 // * Create a global reference to Lua state for further access outside Lua
 // * Call to LuaOS version of pmain
+extern void LuaStopAllThreadsAndClose(lua_State *L);  // lua/modules/sys/thread.c
+
 int luaos_main (void) {
   int status, result;
 
@@ -285,7 +346,11 @@ int luaos_main (void) {
   result = lua_toboolean(L, -1);  /* get result */
   report(L, status);
 
-  lua_close(L);
+  // VM restart path: stop every Lua thread, then close the VM, both under
+  // the VM lock (see LuaStopAllThreadsAndClose). The cached REPL state for
+  // the SIGINT path is dropped first so it can never touch the dying VM.
+  g_L = NULL;
+  LuaStopAllThreadsAndClose(L);
 
   return (result && status == LUA_OK) ? EXIT_SUCCESS : EXIT_FAILURE;
 }

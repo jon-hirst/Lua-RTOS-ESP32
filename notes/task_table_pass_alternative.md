@@ -220,3 +220,37 @@ corruption, no more lock leak on interrupt) plus an enforced concurrency
 protocol (no Lua under foreign locks, release before blocking), with the
 per-site dispatcher/teardown work as its mandatory companions for Paho and
 LoRa.
+
+---
+
+## Verified correction (2026-12-16, implementation read-through)
+
+Section A above says to "keep the `lua_pcallk`/`lua_callk` locking **as is**"
+and that "the project's current 'lock across whole pcall' shape is not itself
+wrong — the missing depth restoration is". That premise is false in this
+tree, verified in the code:
+
+- `lua/src/lapi.h:34-35` unconditionally defines `lua_lock`/`lua_unlock` as
+  `((void) 0)`, shadowing the `#if !defined(lua_lock)` fallback in
+  `lua/src/llimits.h`, and no `lua/src` file includes
+  `lua/common/luaconf_custom.h` — the remap of `lua_lock` to the real lock
+  never reaches the core. Every `lua_lock` call site in `lua/src`
+  (`lua_pcallk` lapi.c:1085/1112, `luaD_hook` ldo.c, `lua_resume` ldo.c,
+  `lua_xmove`, …) compiles to nothing even with
+  `CONFIG_LUA_RTOS_LUA_USE_LOCKS=y` (the value in sdkconfig).
+- `LuaLock`/`LuaUnlock` are only taken through the remap in units that
+  include `luaconf_custom.h` (lua/common/sys.c, shell.c, linenoise.c,
+  lrotable.h includers, the lua_rtos_main.c unit that defines them) — a
+  handful of balanced pairs, never held around executing Lua.
+- Net: with locks "enabled", **the VM is never locked at all**. The
+  hook-throw corruption (section A's motivating case) cannot even happen
+  today, because the lock it would corrupt is never held; what actually
+  happens is the raw F01 free-for-all on every callback site, since
+  `luaS_callback_call`'s `lua_pcall` runs unlocked in the core.
+
+Consequence for this design: the whole-pcall lock is **introduced**, not
+"kept". In the PLAN.md breakdown, F01b step 2 folds this in — the core's
+`lua_lock` call sites already exist and are correctly placed; only the
+macro plumbing (lapi.h/llimits.h) must route them to the real lock. The
+depth-restore machinery (F01b step 1, now implemented) is the repair layer
+on top of whatever lock that becomes active.

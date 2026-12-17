@@ -56,6 +56,7 @@
 #include "thread.h"
 #include "error.h"
 #include "blocks.h"
+#include "luaconf_custom.h"  /* LuaSuspendVM/LuaResumeVM */
 
 #include <unistd.h>
 #include <stdlib.h>
@@ -112,8 +113,12 @@ static void cleanup(void *args) {
 	struct pthread *pthread = _pthread_get(info->pthread);
 
 	if (pthread) {
+	    // Both references were created in the PARENT state's registry, so
+	    // both unrefs belong on PL (the old code unref'd function_ref on
+	    // the child). The exiting task releases them under the VM lock;
+	    // the GC then collects the thread object.
 	    lua_lock(info->lthread->PL);
-		luaL_unref(info->lthread->L, LUA_REGISTRYINDEX, info->lthread->function_ref);
+		luaL_unref(info->lthread->PL, LUA_REGISTRYINDEX, info->lthread->function_ref);
 		luaL_unref(info->lthread->PL, LUA_REGISTRYINDEX, info->lthread->thread_ref);
 		lua_unlock(info->lthread->PL);
 	}
@@ -131,8 +136,11 @@ void lthread_init(void *arg) {
 void *lthread_start_task(void *arg) {
 	lthread_t *thread = (struct lthread *)arg;
 
-	luaL_checktype(thread->L, 1, LUA_TFUNCTION);
-
+	// No argument check here: new_thread already ran it in the parent,
+	// protected by the parent's lua_pcall. Checking here would be an
+	// unprotected throw across the task boundary. The body runs inside
+	// lua_pcall, which holds the VM lock.
+	//
 	// Create and populate cleanup info
 	lcleanup_info_t *info = malloc(sizeof(lcleanup_info_t));
 	if (!info) {
@@ -270,55 +278,87 @@ static int lthread_resume_pthreads(lua_State *L, int thid) {
 	return 0;
 }
 
-static int lthread_stop_pthreads(lua_State *L, int thid) {
+// Stop one Lua thread cooperatively: freeze it wherever it is, then delete
+// it only when it cannot own the VM lock (never vTaskDelete a lock owner —
+// that is the owner-dead freeze). When called from Lua the calling task
+// owns the VM lock, so the target is always parked with zero holds; the
+// suspend-then-check-then-kill sequence keeps the guarantee even if a
+// future caller does not hold the lock.
+//
+// Returns 0 stopped, 1 skipped (owns the VM lock; warned, left running),
+// 2 for the calling thread itself.
+static int lthread_stop_one(lua_State *L, task_info_t *cinfo) {
+	struct pthread *tptr = _pthread_get(cinfo->thid);
+	TaskHandle_t ttask = tptr ? tptr->task : NULL;
+	TaskHandle_t self = xTaskGetCurrentTaskHandle();
+
+	if (ttask == self) {
+		// Never suspend or kill the calling thread from here.
+		return 2;
+	}
+
+	if (ttask) {
+		// Freeze the task wherever it is before any decision: from here it
+		// can neither run Lua nor acquire the VM lock.
+		vTaskSuspend(ttask);
+	}
+
+	if ((ttask != NULL) && LuaLockOwnedByTask(ttask)) {
+		// Not reachable from a Lua binding; warn and leave the task alive
+		// (its resumption may clear an earlier pthread suspend).
+		lua_writestringerror("%s", "thread: refusing to stop a task that owns the VM lock\n");
+		vTaskResume(ttask);
+		return 1;
+	}
+
+	_pthread_stop(cinfo->thid);
+
+	luaL_unref(L, LUA_REGISTRYINDEX, cinfo->lthread->function_ref);
+	luaL_unref(L, LUA_REGISTRYINDEX, cinfo->lthread->thread_ref);
+
+	_pthread_free(cinfo->thid, 1);
+	free(cinfo->lthread);
+
+	return 0;
+}
+
+// Internal, non-throwing walk. Returns 0 on success, -1 when the task list
+// is unavailable, -2 for an invalid thid, 2 when the asked-for thread is the
+// calling thread, 3 when the asked-for thread does not exist or is not a
+// Lua thread.
+static int lthread_stop_pthreads_impl(lua_State *L, int thid) {
 	task_info_t *info;
 	task_info_t *cinfo;
-	int stopped = 0;
-	int check = 0;
+	int found = 0;
 
-	// Sanity checks
 	if ((thid < 1) && (thid != -1)) {
-		luaL_exception(L, LUA_THREAD_ERR_INVALID_THREAD_ID);
-	}
-
-	if (thid == lua_thread) {
-		luaL_exception_extended(L, LUA_THREAD_ERR_NOT_ALLOWED, "lua main thread can not be stopped");
-	}
-
-	// Check that thid exists
-	if (thid != -1) {
-		check = 1;
+		return -2;
 	}
 
 	info = GetTaskInfo();
 	if (!info) {
-		luaL_exception(L, LUA_THREAD_ERR_GET_TASKLIST);
+		return -1;
 	}
 
 	cinfo = info;
 	while (cinfo->stack_size > 0) {
 		if ((cinfo->task_type == 2) && (cinfo->thid != lua_thread)) {
+			int rc;
+
 			if (thid && (cinfo->thid == thid)) {
-				_pthread_stop(cinfo->thid);
-
-				luaL_unref(L, LUA_REGISTRYINDEX, cinfo->lthread->function_ref);
-				luaL_unref(L, LUA_REGISTRYINDEX, cinfo->lthread->thread_ref);
-
-				_pthread_free(cinfo->thid, 1);
-				free(cinfo->lthread);
-
-				stopped++;
-				break;
+				rc = lthread_stop_one(L, cinfo);
+				if (rc == 0) {
+					found = 1;
+					break;
+				} else if (rc == 1) {
+					found = 1;  // skipped: asked-for thread exists
+				} else {
+					return 2;  // self
+				}
 			} else if (thid == -1) {
-				_pthread_stop(cinfo->thid);
-
-				luaL_unref(L, LUA_REGISTRYINDEX, cinfo->lthread->function_ref);
-				luaL_unref(L, LUA_REGISTRYINDEX, cinfo->lthread->thread_ref);
-
-				_pthread_free(cinfo->thid, 1);
-				free(cinfo->lthread);
-
-				stopped++;
+				rc = lthread_stop_one(L, cinfo);
+				// rc 1 (VM-lock owner) and 2 (self) are silently skipped
+				// here: stop-all must not die on an uncooperative thread.
 			}
 		}
 		cinfo++;
@@ -326,11 +366,55 @@ static int lthread_stop_pthreads(lua_State *L, int thid) {
 
 	free(info);
 
-	if (!stopped && check) {
+	if (!found && (thid != -1)) {
+		return 3;
+	}
+
+	return 0;
+}
+
+static int lthread_stop_pthreads(lua_State *L, int thid) {
+	int rc;
+
+	if (thid == lua_thread) {
+		luaL_exception_extended(L, LUA_THREAD_ERR_NOT_ALLOWED, "lua main thread can not be stopped");
+	}
+
+	rc = lthread_stop_pthreads_impl(L, thid);
+
+	if (rc == -2) {
+		luaL_exception(L, LUA_THREAD_ERR_INVALID_THREAD_ID);
+	}
+
+	if (rc == -1) {
+		luaL_exception(L, LUA_THREAD_ERR_GET_TASKLIST);
+	}
+
+	if (rc == 2) {
+		luaL_exception_extended(L, LUA_THREAD_ERR_NOT_ALLOWED, "cannot stop the calling thread from inside it");
+	}
+
+	if (rc == 3) {
 		luaL_exception_extended(L, LUA_THREAD_ERR_NON_EXISTENT, "or is not a Lua thread");
 	}
 
 	return 0;
+}
+
+// VM shutdown: stop every Lua thread, then close the VM, all under the VM
+// lock. Called from luaos_main on the restart path — runs outside any Lua
+// protected call, so it must never throw (the internal, non-throwing walk
+// is used). Parked threads are frozen and deleted with the lock free.
+void LuaStopAllThreadsAndClose(lua_State *L) {
+	LuaLock(L);
+
+	(void)lthread_stop_pthreads_impl(L, -1);
+
+	// The lock's last hold is released without the state: lua_close
+	// (next statement) frees it, so the per-state hold counter dies with
+	// it; the global mutex outlives the VM.
+	lua_close(L);
+	LuaUnlockNoState();
 }
 
 static int lthread_list(lua_State *L) {
@@ -700,7 +784,12 @@ static int lthread_sleep(lua_State* L) {
 	// Check argument (seconds)
 	seconds = luaL_checkinteger(L, 1);
 
+	// Release the VM lock for the whole sleep so other Lua tasks
+	// interleave; re-acquire every hold before returning to the VM
+	// (see sys/lua_adds.inc).
+	int vm_holds = LuaSuspendVM(L);
 	sleep(seconds);
+	LuaResumeVM(L, vm_holds);
 
 	return 0;
 }
@@ -711,7 +800,10 @@ static int lthread_sleepms(lua_State* L) {
 	// Check argument (seconds)
 	milliseconds = luaL_checkinteger(L, 1);
 
+	// See lthread_sleep.
+	int vm_holds = LuaSuspendVM(L);
 	usleep(milliseconds * 1000);
+	LuaResumeVM(L, vm_holds);
 
 	return 0;
 }
@@ -722,7 +814,10 @@ static int lthread_sleepus(lua_State* L) {
 	// Check argument (seconds)
 	useconds = luaL_checkinteger(L, 1);
 
+	// See lthread_sleep.
+	int vm_holds = LuaSuspendVM(L);
 	usleep(useconds);
+	LuaResumeVM(L, vm_holds);
 
 	return 0;
 }

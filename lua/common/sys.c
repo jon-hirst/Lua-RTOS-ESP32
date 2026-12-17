@@ -86,16 +86,17 @@ lua_callback_t *luaS_callback_create(lua_State *L, int index) {
     // Copy callback function to thread
     lua_rawgeti(L, LUA_REGISTRYINDEX, cbref);
     lua_xmove(L, TL, 1);
-    lua_unlock(L);
 
     // Get a copy of the callback
     lua_pushvalue(TL,1);
+    lua_unlock(L);
 
     callback->L = L;
     callback->TL = TL;
     callback->callback = cbref;
     callback->lthread = tref;
     callback->arg = argref;
+    callback->refcnt = 1;  // the creating object is the first user
 
     return callback;
 }
@@ -107,6 +108,12 @@ lua_State *luaS_callback_state(lua_callback_t *callback) {
 }
 
 int luaS_callback_call_return(lua_callback_t *callback, int args, int rets) {
+    // The whole entry — arg prelude, pcall and epilogue — runs under the
+    // VM lock. The lock is recursive, the pcall takes it again inside, and
+    // the depth restore in luaD_pcall resynchronizes any error unwinding,
+    // so the unlock below always balances.
+    lua_lock(callback->TL);
+
     if (callback->arg != LUA_REFNIL) {
         args++;
         lua_rawgeti(callback->TL, LUA_REGISTRYINDEX, callback->arg );
@@ -117,6 +124,8 @@ int luaS_callback_call_return(lua_callback_t *callback, int args, int rets) {
     // Copy callback to thread
     lua_pushvalue(callback->TL, 1);
 
+    lua_unlock(callback->TL);
+
     return rc;
 }
 
@@ -125,12 +134,44 @@ int luaS_callback_call(lua_callback_t *callback, int args) {
 }
 
 void luaS_callback_destroy(lua_callback_t *callback) {
+    // A callback can outlive its creating object while an asynchronous
+    // dispatcher still holds it: this destroys ONE user's interest, and the
+    // registry references and the structure are released only by the last
+    // user, so callback->TL and the references stay valid for the others.
+    if (callback == NULL) {
+        return;
+    }
+
+    if (__atomic_sub_fetch(&callback->refcnt, 1, __ATOMIC_SEQ_CST) == 0) {
+        // Last user gone: unref under the VM lock. Also unref the arg
+        // reference, which leaked before.
+        lua_lock(callback->L);
+        luaL_unref(callback->L, LUA_REGISTRYINDEX, callback->callback);
+        luaL_unref(callback->L, LUA_REGISTRYINDEX, callback->lthread);
+        luaL_unref(callback->L, LUA_REGISTRYINDEX, callback->arg);
+        lua_unlock(callback->L);
+
+        free(callback);
+    }
+}
+
+void luaS_callback_hold(lua_callback_t *callback) {
+    // See luaS_callback_destroy.
     assert(callback != NULL);
 
-    lua_lock(callback->L);
-    luaL_unref(callback->L, LUA_REGISTRYINDEX, callback->callback);
-    luaL_unref(callback->L, LUA_REGISTRYINDEX, callback->lthread);
-    lua_unlock(callback->L);
+    __atomic_add_fetch(&callback->refcnt, 1, __ATOMIC_SEQ_CST);
+}
 
-    free(callback);
+void luaS_callback_lock(lua_callback_t *callback) {
+    // Foreign-task Lua entries run entirely under the VM lock (the pushes
+    // included); the funnel's pcall takes it again inside.
+    assert(callback != NULL);
+
+    lua_lock(callback->TL);
+}
+
+void luaS_callback_unlock(lua_callback_t *callback) {
+    assert(callback != NULL);
+
+    lua_unlock(callback->TL);
 }

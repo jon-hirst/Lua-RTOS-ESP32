@@ -278,7 +278,11 @@ static int levent_disable( lua_State* L ) {
     // Lua task's TWDT subscription can only be fed from vm_hook, which cannot
     // fire while this task is blocked in C, so hold the TWDT for the
     // duration of the wait (see sys/twdt.h).
+    //
+    // The VM lock is released for the whole wait (see sys/lua_adds.inc);
+    // the event mutex is only ever taken with the lock already released.
     bool wdt_held = twdt_hold();
+    int vm_holds = LuaSuspendVM(L);
     uint8_t d;
     while (has_pending_events(udata)) {
         xQueueReceive(udata->q, &d, portMAX_DELAY);
@@ -287,6 +291,7 @@ static int levent_disable( lua_State* L ) {
         udata->pending--;
         mtx_unlock(&udata->mtx);
     }
+    LuaResumeVM(L, vm_holds);
     twdt_resume(wdt_held);
 
     return 0;
@@ -316,10 +321,15 @@ static int levent_wait( lua_State* L ) {
     // TWDT subscription can only be fed from vm_hook, which cannot fire while
     // this task is blocked in C, so hold the TWDT for the duration of the
     // wait (see sys/twdt.h).
+    //
+    // The VM lock is released for the whole wait (see sys/lua_adds.inc);
+    // the event's own mutex was released above already.
+    int vm_holds = LuaSuspendVM(L);
     bool wdt_held = twdt_hold();
     uint8_t d = 0;
     xQueueReceive(clistener->q, &d, portMAX_DELAY);
     twdt_resume(wdt_held);
+    LuaResumeVM(L, vm_holds);
 
     lua_pushboolean(L, (d == 0));
 
@@ -425,7 +435,12 @@ static int levent_broadcast( lua_State* L ) {
         // The Lua task's TWDT subscription can only be fed from vm_hook,
         // which cannot fire while this task is blocked in C, so hold the
         // TWDT for the duration of the wait (see sys/twdt.h).
+        //
+        // The VM lock is released for the whole wait (see
+        // sys/lua_adds.inc); the event mutex is only ever taken with the
+        // lock already released.
         bool wdt_held = twdt_hold();
+        int vm_holds = LuaSuspendVM(L);
         uint8_t d;
         while (has_pending_events(udata)) {
             xQueueReceive(udata->q, &d, portMAX_DELAY);
@@ -434,6 +449,7 @@ static int levent_broadcast( lua_State* L ) {
             udata->pending--;
             mtx_unlock(&udata->mtx);
         }
+        LuaResumeVM(L, vm_holds);
         twdt_resume(wdt_held);
     }
 

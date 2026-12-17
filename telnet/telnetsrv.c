@@ -197,6 +197,9 @@ static int process(telnet_request_handle *request) {
         last = clock()/CLOCKS_PER_SEC;
 
         if (telnet_callback != NULL) {
+          // The whole entry — global writes, pushes, call, clears — under
+          // the VM lock; a busy session just queues behind it.
+          luaS_callback_lock(telnet_callback);
           lua_State *state = luaS_callback_state(telnet_callback);
 
           // set the globals
@@ -211,6 +214,7 @@ static int process(telnet_request_handle *request) {
           // clear the globals
           lua_pushnil(state);
           lua_setglobal(state, "telnet_internal_handle");
+          luaS_callback_unlock(telnet_callback);
         }
 
       }

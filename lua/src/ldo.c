@@ -996,6 +996,23 @@ static CallInfo *findpcall (lua_State *L) {
 
 
 /*
+** (Lua-RTOS) Restore this task's hold count on the global VM lock to the
+** value it had when the protected call was entered.  A throw can longjmp
+** across the paired lua_unlock/lua_lock of hooks or continuations, leaving
+** the count unbalanced; each protected boundary resynchronizes it so the
+** caller's paired lua_unlock stays balanced.  With the no-op lock build
+** the count never moves and this collapses to nothing.  Defined above
+** its first user, lua_resume.
+*/
+static void vm_restore_depth (lua_State *L, int depth) {
+  while (L->vm_lock_depth < depth)
+    lua_lock(L);     /* under-held (hook released it, then threw): re-acquire */
+  while (L->vm_lock_depth > depth)
+    lua_unlock(L);   /* over-held (throw skipped an unlock): drop surplus */
+}
+
+
+/*
 ** Signal an error in the call to 'lua_resume', not in the execution
 ** of the coroutine itself. (Such errors should not be handled by any
 ** coroutine error handler and should not kill the coroutine.)
@@ -1070,6 +1087,7 @@ static TStatus precover (lua_State *L, TStatus status) {
 LUA_API int lua_resume (lua_State *L, lua_State *from, int nargs,
                                       int *nresults) {
   TStatus status;
+  int old_lockdepth;  /* (Lua-RTOS) hold count at entry */
   lua_lock(L);
   if (L->status == LUA_OK) {  /* may be starting a coroutine */
     if (L->ci != &L->base_ci)  /* not in base level? */
@@ -1079,6 +1097,7 @@ LUA_API int lua_resume (lua_State *L, lua_State *from, int nargs,
   }
   else if (L->status != LUA_YIELD)  /* ended with errors? */
     return resume_error(L, "cannot resume dead coroutine", nargs);
+  old_lockdepth = L->vm_lock_depth;  /* (Lua-RTOS) after the early returns */
   L->nCcalls = (from) ? getCcalls(from) : 0;
   if (getCcalls(L) >= LUAI_MAXCCALLS)
     return resume_error(L, "C stack overflow", nargs);
@@ -1091,6 +1110,7 @@ LUA_API int lua_resume (lua_State *L, lua_State *from, int nargs,
   if (l_likely(!errorstatus(status)))
     lua_assert(status == L->status);  /* normal end or yield */
   else {  /* unrecoverable error */
+    vm_restore_depth(L, old_lockdepth);  /* (Lua-RTOS) resync before cleanup */
     L->status = status;  /* mark thread as 'dead' */
     luaD_seterrorobj(L, status, L->top.p);  /* push error message */
     L->ci->top.p = L->top.p;
@@ -1188,9 +1208,11 @@ TStatus luaD_pcall (lua_State *L, Pfunc func, void *u, ptrdiff_t old_top,
   CallInfo *old_ci = L->ci;
   lu_byte old_allowhooks = L->allowhook;
   ptrdiff_t old_errfunc = L->errfunc;
+  int old_lockdepth = L->vm_lock_depth;  /* (Lua-RTOS) hold count at entry */
   L->errfunc = ef;
   status = luaD_rawrunprotected(L, func, u);
   if (l_unlikely(status != LUA_OK)) {  /* an error occurred? */
+    vm_restore_depth(L, old_lockdepth);  /* (Lua-RTOS) resync before cleanup */
     L->ci = old_ci;
     L->allowhook = old_allowhooks;
     status = luaD_closeprotected(L, old_top, status);

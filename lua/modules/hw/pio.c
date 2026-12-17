@@ -79,8 +79,11 @@ static void pioTask(void *taskArgs) {
     for(;;) {
         xTaskNotifyWait(0, 0, &data, portMAX_DELAY);
 
+        // Entry under the VM lock.
+        luaS_callback_lock(args->callback);
         lua_pushinteger(luaS_callback_state(args->callback), data);
         luaS_callback_call(args->callback, 1);
+        luaS_callback_unlock(args->callback);
 
         if (args->pin < 40) {
             gpio_intr_enable(args->pin);

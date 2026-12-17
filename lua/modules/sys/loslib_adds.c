@@ -11,6 +11,7 @@
 #include "luartos.h"
 #include "lua.h"
 #include "lauxlib.h"
+#include "luaconf_custom.h"  /* LuaSuspendVM/LuaResumeVM */
 
 /* os_settime() in loslib_adds.inc forward-declares os_time() which is static
  * in the stock loslib.c TU and therefore not accessible from here.  Provide

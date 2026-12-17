@@ -57,6 +57,7 @@
 #include "lauxlib.h"
 #include "uart.h"
 #include "error.h"
+#include "luaconf_custom.h"  /* LuaSuspendVM/LuaResumeVM */
 
 #include <drivers/gpio.h>
 #include <drivers/cpu.h>
@@ -276,17 +277,23 @@ static int luart_read( lua_State* L ) {
     // task's TWDT subscription can only be fed from vm_hook, which cannot fire
     // while this task is blocked in C, so hold the TWDT for the duration of
     // the read (see sys/twdt.h).
+    //
+    // The VM lock is released for the whole read; re-acquired before
+    // pushing results (see sys/lua_adds.inc).
     bool held = twdt_hold();
+    int vm_holds = LuaSuspendVM(L);
 
     // Read ...
     if (strcmp("*l", format) == 0) {
         char *str = (char *)malloc(sizeof(char) * LUAL_BUFFERSIZE);
         if (NULL == str) {
+            LuaResumeVM(L, vm_holds);
             twdt_resume(held);
             return luaL_error(L, "could not allocate memory to read *l");
         }
 
         res = uart_reads(id, str, LUAL_BUFFERSIZE, 0, timeout);
+        LuaResumeVM(L, vm_holds);
         if (res) {
             lua_pushlstring(L, str, strlen(str));
         } else {
@@ -299,11 +306,13 @@ static int luart_read( lua_State* L ) {
     } else if (strcmp("*el", format) == 0) {
         char *str = (char *)malloc(sizeof(char) * LUAL_BUFFERSIZE);
         if (NULL == str) {
+            LuaResumeVM(L, vm_holds);
             twdt_resume(held);
             return luaL_error(L, "could not allocate memory to read *el");
         }
 
         res = uart_reads(id, str, LUAL_BUFFERSIZE, 1, timeout);
+        LuaResumeVM(L, vm_holds);
         if (res) {
             lua_pushlstring(L, str, strlen(str));
         } else {
@@ -315,6 +324,7 @@ static int luart_read( lua_State* L ) {
         return 1;
     } else if (strcmp("*c", format) == 0) {
         res = uart_read(id, (char *)&c, timeout);
+        LuaResumeVM(L, vm_holds);
         if (res) {
             lua_pushinteger(L, c & 0x000000ff);
         } else {
@@ -324,6 +334,7 @@ static int luart_read( lua_State* L ) {
         twdt_resume(held);
         return 1;
     } else {
+        LuaResumeVM(L, vm_holds);
         twdt_resume(held);
         return luaL_error(L, "invalid format");
     }

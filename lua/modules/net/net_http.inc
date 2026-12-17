@@ -74,14 +74,23 @@ static int lhttp_get( lua_State* L ) {
     net_http_client_t client = HTTP_CLIENT_INITIALIZER;
     net_http_response_t response;
 
+    // The http driver blocks in getaddrinfo/connect/SSL_connect/recv, so
+    // the VM lock is suspended around every driver call; the Lua pushes
+    // between them take it again (see sys/lua_adds.inc).
+    int vm_holds = LuaSuspendVM(L);
+
     if ((error = net_http_create_client(server, "443", &client))) {
+        LuaResumeVM(L, vm_holds);
         return luaL_driver_error(L, error);
     }
 
     if ((error = net_http_get(&client, resource, expected_content_type, &response))) {
+        LuaResumeVM(L, vm_holds);
         net_http_destroy_client(&client);
         return luaL_driver_error(L, error);
     }
+
+    LuaResumeVM(L, vm_holds);
 
     // push response code
     lua_pushinteger(L, response.code);
@@ -94,16 +103,23 @@ static int lhttp_get( lua_State* L ) {
 
         uint8_t buffer[1024];
         while (response.size > 0){
+            vm_holds = LuaSuspendVM(L);
             if ((error = net_http_read_response(&response, buffer, sizeof(buffer)))) {
+                LuaResumeVM(L, vm_holds);
                 net_http_destroy_client(&client);
                 return luaL_driver_error(L, error);
             }
+            LuaResumeVM(L, vm_holds);
             lua_pushlstring(L, (char*)buffer, response.len);
             lua_rawseti(L, -2, count++);
         }
     }
 
-    if ((error = net_http_destroy_client(&client))) {
+    vm_holds = LuaSuspendVM(L);
+    error = net_http_destroy_client(&client);
+    LuaResumeVM(L, vm_holds);
+
+    if (error) {
         return luaL_driver_error(L, error);
     }
 
@@ -142,14 +158,21 @@ static int lhttp_download( lua_State* L ) {
     net_http_client_t client = HTTP_CLIENT_INITIALIZER;
     net_http_response_t response;
 
+    // See lhttp_get: suspend around every blocking driver call.
+    int vm_holds = LuaSuspendVM(L);
+
     if ((error = net_http_create_client(server, "443", &client))) {
+        LuaResumeVM(L, vm_holds);
         return luaL_driver_error(L, error);
     }
 
     if ((error = net_http_get(&client, resource, expected_content_type, &response))) {
+        LuaResumeVM(L, vm_holds);
         net_http_destroy_client(&client);
         return luaL_driver_error(L, error);
     }
+
+    LuaResumeVM(L, vm_holds);
 
     // push response code
     lua_pushinteger(L, response.code);
@@ -167,12 +190,15 @@ static int lhttp_download( lua_State* L ) {
         uint8_t buffer[1024];
         size_t written;
         while (response.size > 0){
+            vm_holds = LuaSuspendVM(L);
             if ((error = net_http_read_response(&response, buffer, sizeof(buffer)))) {
+                LuaResumeVM(L, vm_holds);
                 net_http_destroy_client(&client);
                 fclose(file);
                 if (!preexists) remove(output_filename);
                 return luaL_driver_error(L, error);
             }
+            LuaResumeVM(L, vm_holds);
             written = fwrite(buffer, 1, response.len, file);
             if (written != response.len) {
                 net_http_destroy_client(&client);
@@ -186,7 +212,11 @@ static int lhttp_download( lua_State* L ) {
 
     fclose(file);
 
-    if ((error = net_http_destroy_client(&client))) {
+    vm_holds = LuaSuspendVM(L);
+    error = net_http_destroy_client(&client);
+    LuaResumeVM(L, vm_holds);
+
+    if (error) {
         return luaL_driver_error(L, error);
     }
 

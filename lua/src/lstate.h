@@ -309,6 +309,10 @@ struct lua_State {
     int ftransfer;  /* offset of first value transferred */
     int ntransfer;  /* number of values transferred */
   } transferinfo;
+  int vm_lock_depth;  /* (Lua-RTOS) holds this task owns on the global VM
+                         lock; maintained by LuaLock/LuaUnlock and restored
+                         by luaD_pcall/lua_resume across error longjmps, so
+                         every protected boundary resyncs the count */
 };
 
 

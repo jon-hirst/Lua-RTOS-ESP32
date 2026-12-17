@@ -13,6 +13,10 @@
 #if CONFIG_LUA_RTOS_LUA_USE_LOCKS && !CONFIG_LUA_RTOS_LUA_USE_JIT_BYTECODE_OPTIMIZER
 	void LuaLock(lua_State *L);
 	void LuaUnlock(lua_State *L);
+	int  LuaSuspendVM(lua_State *L);
+	void LuaResumeVM(lua_State *L, int depth);
+	int  LuaLockOwnedByTask(void *task);
+	void LuaUnlockNoState(void);
 
 	#undef  lua_lock
 	#define lua_lock(L)          LuaLock(L)
@@ -24,7 +28,11 @@
 	#define lua_lock(L)
 	#undef  lua_unlock
 	#define lua_unlock(L)
-	#define luai_threadyield(L) 
+	#define luai_threadyield(L)
+	#define LuaSuspendVM(L)   (0)
+	#define LuaResumeVM(L,d)  ((void)0)
+	#define LuaLockOwnedByTask(t)   (0)
+	#define LuaUnlockNoState()      ((void)0)
 #endif
 
 #undef  LUA_PROMPT

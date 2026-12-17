@@ -142,13 +142,19 @@ static int lcan_recv(lua_State* L) {
     // task's TWDT subscription can only be fed from vm_hook, which cannot fire
     // while this task is blocked in C, so hold the TWDT for the duration of
     // the wait (see sys/twdt.h).
+    //
+    // The VM lock is released for the whole wait; re-acquired before
+    // pushing results (see sys/lua_adds.inc).
     bool can_wdt_held = twdt_hold();
+    int vm_holds = LuaSuspendVM(L);
 
     if ((error = can_rx(id, &msg_id, &msg_id_type, data, &len, timeout))) {
+        LuaResumeVM(L, vm_holds);
         twdt_resume(can_wdt_held);
         return luaL_driver_error(L, error);
     }
 
+    LuaResumeVM(L, vm_holds);
     twdt_resume(can_wdt_held);
 
     lua_pushinteger(L, msg_id);
@@ -179,10 +185,14 @@ static int lcan_dump(lua_State* L) {
     // task's TWDT subscription can only be fed from vm_hook, which cannot
     // fire while this task is blocked in C, so hold the TWDT for the
     // duration of the loop (see sys/twdt.h).
+    //
+    // The VM lock is released for the whole loop (see sys/lua_adds.inc).
     bool can_wdt_held = twdt_hold();
+    int vm_holds = LuaSuspendVM(L);
 
     while (!dump_stop) {
         if ((error = can_rx(id, &msg_id, &msg_id_type, data, &len, portMAX_DELAY))) {
+                LuaResumeVM(L, vm_holds);
                 twdt_resume(can_wdt_held);
                 return luaL_driver_error(L, error);
         }
@@ -200,6 +210,7 @@ static int lcan_dump(lua_State* L) {
         printf("\r\n");
     }
 
+    LuaResumeVM(L, vm_holds);
     twdt_resume(can_wdt_held);
 
     return 0;

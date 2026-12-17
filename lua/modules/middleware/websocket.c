@@ -70,26 +70,32 @@ static int event_index(const char *ev) {
 static void srv_on_open(void *handle, int fd, void *user_data) {
     lws_server_t *srv = (lws_server_t *)user_data;
     if (!srv->cbs[WS_CB_OPEN]) return;
+    luaS_callback_lock(srv->cbs[WS_CB_OPEN]);   /* whole entry under the VM lock */
     lua_State *L = luaS_callback_state(srv->cbs[WS_CB_OPEN]);
     lua_pushinteger(L, fd);
     luaS_callback_call(srv->cbs[WS_CB_OPEN], 1);
+    luaS_callback_unlock(srv->cbs[WS_CB_OPEN]);
 }
 
 static void srv_on_message(void *handle, const char *payload, size_t len,
                             void *user_data) {
     lws_server_t *srv = (lws_server_t *)user_data;
     if (!srv->cbs[WS_CB_MESSAGE]) return;
+    luaS_callback_lock(srv->cbs[WS_CB_MESSAGE]);
     lua_State *L = luaS_callback_state(srv->cbs[WS_CB_MESSAGE]);
     lua_pushlstring(L, payload, len);
     luaS_callback_call(srv->cbs[WS_CB_MESSAGE], 1);
+    luaS_callback_unlock(srv->cbs[WS_CB_MESSAGE]);
 }
 
 static void srv_on_close(void *handle, int fd, void *user_data) {
     lws_server_t *srv = (lws_server_t *)user_data;
     if (!srv->cbs[WS_CB_CLOSE]) return;
+    luaS_callback_lock(srv->cbs[WS_CB_CLOSE]);
     lua_State *L = luaS_callback_state(srv->cbs[WS_CB_CLOSE]);
     lua_pushinteger(L, fd);
     luaS_callback_call(srv->cbs[WS_CB_CLOSE], 1);
+    luaS_callback_unlock(srv->cbs[WS_CB_CLOSE]);
 }
 
 /* ======================================================= server Lua API */
@@ -188,9 +194,11 @@ static void cli_on_message(void *handle, const char *payload, size_t len,
                             void *user_data) {
     lws_client_t *cli = (lws_client_t *)user_data;
     if (!cli->cbs[WS_CB_MESSAGE]) return;
+    luaS_callback_lock(cli->cbs[WS_CB_MESSAGE]);
     lua_State *L = luaS_callback_state(cli->cbs[WS_CB_MESSAGE]);
     lua_pushlstring(L, payload, len);
     luaS_callback_call(cli->cbs[WS_CB_MESSAGE], 1);
+    luaS_callback_unlock(cli->cbs[WS_CB_MESSAGE]);
 }
 
 static void cli_on_close(void *handle, int fd, void *user_data) {

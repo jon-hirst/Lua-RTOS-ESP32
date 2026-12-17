@@ -463,9 +463,12 @@ static int lwifi_stat(lua_State* L) {
 #if CONFIG_ESP32_WIFI_NVS_ENABLED
 static void lwifi_wps_pin(char* pin) {
     if (wps_callback != NULL) {
+        // Entry under the VM lock.
+        luaS_callback_lock(wps_callback);
         lua_State *state = luaS_callback_state(wps_callback);
         lua_pushstring(state, pin);
         luaS_callback_call(wps_callback, 1);
+        luaS_callback_unlock(wps_callback);
     }
     free(pin);
 }
@@ -494,10 +497,13 @@ static int lwifi_wps(lua_State* L) {
 
 static void lwifi_sc_config(char* ssid, char* password) {
     if (sc_callback != NULL) {
+        // Entry under the VM lock.
+        luaS_callback_lock(sc_callback);
         lua_State *state = luaS_callback_state(sc_callback);
         lua_pushstring(state, ssid);
         lua_pushstring(state, password);
         luaS_callback_call(sc_callback, 2);
+        luaS_callback_unlock(sc_callback);
     }
     /* ssid and password are allocated (and freed) by esp_smartconfig_... */
 }

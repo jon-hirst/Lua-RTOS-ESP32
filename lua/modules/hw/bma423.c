@@ -54,9 +54,12 @@ static void bma423_callback_bridge(uint8_t status0, uint8_t status1) {
     if (bma423_lua_cb == NULL) return;
     lua_State *state = luaS_callback_state(bma423_lua_cb);
     if (state == NULL) return;
+    // Entry under the VM lock.
+    luaS_callback_lock(bma423_lua_cb);
     lua_pushinteger(state, status0);
     lua_pushinteger(state, status1);
     luaS_callback_call(bma423_lua_cb, 2);
+    luaS_callback_unlock(bma423_lua_cb);
 }
 
 /* ------------------------------------------------------------------ */

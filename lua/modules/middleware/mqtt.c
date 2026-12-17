@@ -56,6 +56,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
+#include "freertos/queue.h"
 
 #include <errno.h>
 #include <string.h>
@@ -130,7 +131,66 @@ typedef struct {
 
     int secure;
     int persistence;
+
+    // Messages dropped because a copy could not be made or the dispatcher
+    // queue was full (the message itself was consumed either way)
+    unsigned int disp_dropped;
 } mqtt_userdata;
+
+// Message dispatcher.
+//
+// The Paho messageArrived callback runs on the library's receive thread under
+// mqttasync_mutex, so running Lua there — or even waiting for the VM lock —
+// would deadlock against a Lua task blocked on a synchronous MQTT call.
+// msgArrived only copies, holds and enqueues; the single global dispatcher
+// task takes only the VM lock, runs each callback and frees the copies.
+#define MQTT_DISPATCH_QUEUE_LEN 16
+
+typedef struct {
+    lua_callback_t *callback; // Matched subscription callback (held)
+    char *topic;              // Copy of the topic
+    uint8_t *payload;         // Copy of the payload (NULL when payloadlen == 0)
+    size_t topiclen;
+    int payloadlen;
+} mqtt_msgitem;
+
+static QueueHandle_t mqtt_dispq = NULL;
+static TaskHandle_t mqtt_disp_task = NULL;
+static int mqtt_disp_ready = 0;  // queue exists AND dispatcher task exists
+
+static void mqtt_dispatcher_task(void *pv) {
+    mqtt_msgitem *item;
+
+    (void)pv;
+
+    for (;;) {
+        if (xQueueReceive(mqtt_dispq, &item, portMAX_DELAY) != pdTRUE)
+            continue;
+        if (item == NULL)
+            continue;
+
+        // This task takes only the VM lock. item->callback is held for the
+        // dispatch, so the callback structure (with its TL thread state,
+        // pinned by the lthread reference until the last release) stays
+        // valid even if the owning client is destroyed while queued.
+        lua_lock(item->callback->TL);
+
+        lua_pushinteger(item->callback->TL, item->payloadlen);
+        lua_pushlstring(item->callback->TL,
+                        (item->payloadlen > 0) ? (const char *)item->payload : "",
+                        item->payloadlen);
+        lua_pushinteger(item->callback->TL, item->topiclen);
+        lua_pushlstring(item->callback->TL, item->topic, item->topiclen);
+        luaS_callback_call(item->callback, 4);
+
+        lua_unlock(item->callback->TL);
+
+        luaS_callback_destroy(item->callback);
+        free(item->topic);
+        free(item->payload);
+        free(item);
+    }
+}
 
 // Emit a Lua exception using the result code (rc) provided by the MQTT library
 static int mqtt_emit_exeption(lua_State* L, int exception, int rc) {
@@ -424,7 +484,10 @@ static void discSuccess(void *context, MQTTAsync_successData *response) {
     mtx_unlock(&mqtt->mtx);
 }
 
-// Message arrived callback
+// Message arrived callback: runs on the Paho receive thread, never calls
+// Lua. Copies the message, holds the matched callbacks and enqueues for
+// the dispatcher; the message is freed here (returning 1 tells the
+// library the data was consumed).
 static int msgArrived(void *context, char * topicName, int topicLen, MQTTAsync_message* m) {
     mqtt_userdata *mqtt = (mqtt_userdata *) context;
     if (mqtt) {
@@ -435,20 +498,46 @@ static int msgArrived(void *context, char * topicName, int topicLen, MQTTAsync_m
         subs = mqtt->subs;
         while (subs) {
             if (topic_matches_sub(subs->topic, topicName)) {
-                // Push argument for the callback's function
-                lua_pushinteger(luaS_callback_state(subs->callback), m->payloadlen);
-                lua_pushlstring(luaS_callback_state(subs->callback), m->payload, m->payloadlen);
+                size_t tlen = (topicLen == 0) ? strlen(topicName) : (size_t)topicLen;
 
-                // see: https://www.ibm.com/support/knowledgecenter/SSFKSJ_7.5.0/com.ibm.mq.javadoc.doc/WMQMQxrCClasses/_m_q_t_t_client_8h.html?view=kc#aa42130dd069e7e949bcab37b6dce64a5
-                if (topicLen == 0) {
-                    lua_pushinteger(luaS_callback_state(subs->callback), strlen(topicName));
-                    lua_pushstring(luaS_callback_state(subs->callback), topicName);
-                } else {
-                    lua_pushinteger(luaS_callback_state(subs->callback), topicLen);
-                    lua_pushlstring(luaS_callback_state(subs->callback), topicName, topicLen);
+                mqtt_msgitem *item = (mqtt_msgitem *)calloc(1, sizeof(mqtt_msgitem));
+                if (item) {
+                    item->callback = subs->callback;
+                    item->topic = (char *)malloc(tlen + 1);
+                    item->payload = (m->payloadlen > 0) ? (uint8_t *)malloc(m->payloadlen) : NULL;
+                    item->topiclen = tlen;
+                    item->payloadlen = m->payloadlen;
+                    if ((item->topic == NULL) || ((m->payloadlen > 0) && (item->payload == NULL))) {
+                        free(item->topic);
+                        free(item->payload);
+                        free(item);
+                        item = NULL;
+                    }
                 }
 
-                luaS_callback_call(subs->callback, 4);
+                if (item) {
+                    if (item->topic) {
+                        memcpy(item->topic, topicName, tlen);
+                    }
+                    if (m->payloadlen > 0) {
+                        memcpy(item->payload, m->payload, m->payloadlen);
+                    }
+
+                    luaS_callback_hold(subs->callback);
+
+                    if (!mqtt_disp_ready || (xQueueSend(mqtt_dispq, &item, 0) != pdTRUE)) {
+                        // Queue full or dispatcher not available: the message
+                        // is lost (counted per client, same exposure as the
+                        // old 1-slot notification queue design flaw).
+                        luaS_callback_destroy(subs->callback);
+                        free(item->topic);
+                        free(item->payload);
+                        free(item);
+                        mqtt->disp_dropped++;
+                    }
+                } else {
+                    mqtt->disp_dropped++;
+                }
             }
             subs = subs->next;
         }
@@ -497,6 +586,7 @@ static int lmqtt_client(lua_State* L) {
     mqtt->subs = NULL;
     mqtt->secure = secure;
     mqtt->persistence = persistence;
+    mqtt->disp_dropped = 0;
 #ifdef OPENSSL
     mqtt->ca_file = (ca_file ? strdup(ca_file) : NULL); //save for use during mqtt_connect
 #endif
@@ -528,6 +618,30 @@ static int lmqtt_client(lua_State* L) {
     rc = MQTTAsync_setCallbacks(mqtt->client, mqtt, NULL, msgArrived, NULL);
     if (rc < 0) {
         return mqtt_emit_exeption(L, LUA_MQTT_ERR_CANT_SET_CALLBACKS, rc);
+    }
+
+    // Create the (single, global) message dispatcher on the first client;
+    // the dispatcher task runs callbacks under the VM lock with the full
+    // Lua thread stack budget.
+    if (!mqtt_disp_ready) {
+        if (mqtt_dispq == NULL) {
+            mqtt_dispq = xQueueCreate(MQTT_DISPATCH_QUEUE_LEN, sizeof(mqtt_msgitem *));
+        }
+
+        if ((mqtt_dispq != NULL) && (mqtt_disp_task == NULL)) {
+            if (xTaskCreatePinnedToCore(
+                    mqtt_dispatcher_task, "mqtt_disp",
+                    CONFIG_LUA_RTOS_LUA_THREAD_STACK_SIZE, NULL,
+                    CONFIG_LUA_RTOS_LUA_THREAD_PRIORITY, &mqtt_disp_task,
+                    CONFIG_LUA_RTOS_LUA_THREAD_CPU) == pdPASS) {
+                mqtt_disp_ready = 1;
+            } else {
+                mqtt_disp_task = NULL;
+            }
+        }
+
+        // If either failed, msgArrived sees mqtt_disp_ready == 0 and drops
+        // (counts) messages instead of blocking.
     }
 
     luaL_getmetatable(L, "mqtt.cli");
@@ -633,8 +747,13 @@ static int lmqtt_connect(lua_State* L) {
 
     bcopy(&conn_opts, &mqtt->conn_opts, sizeof(MQTTAsync_connectOptions));
 
+    // The connect handshake parks this task for up to the connect
+    // timeout: suspend the VM lock for it (see sys/lua_adds.inc).
+    int vm_holds = LuaSuspendVM(L);
+
     // Try to connect
     if (!wait_for_network_init(10)) {
+        LuaResumeVM(L, vm_holds);
         mtx_lock(&mqtt->mtx);
         mqtt->connTask = NULL;
         mtx_unlock(&mqtt->mtx);
@@ -647,6 +766,7 @@ static int lmqtt_connect(lua_State* L) {
     // Wait for connection
     uint32_t rc_val;
     if (xTaskNotifyWait(ULONG_MAX, ULONG_MAX, &rc_val, MQTT_CONNECT_TIMEOUT / portTICK_PERIOD_MS) == pdTRUE) {
+        LuaResumeVM(L, vm_holds);
         mtx_lock(&mqtt->mtx);
         mqtt->connTask = NULL;
         mtx_unlock(&mqtt->mtx);
@@ -659,12 +779,15 @@ static int lmqtt_connect(lua_State* L) {
             case 5: return luaL_exception_extended(L, LUA_MQTT_ERR_CANT_CONNECT, "connection refused, not authorized");
         }
     } else {
+        LuaResumeVM(L, vm_holds);
         mtx_lock(&mqtt->mtx);
         mqtt->connTask = NULL;
         mtx_unlock(&mqtt->mtx);
 
         return luaL_exception_extended(L, LUA_MQTT_ERR_CANT_CONNECT, "timeout");
     }
+
+    LuaResumeVM(L, vm_holds);
 
     mtx_lock(&mqtt->mtx);
     mqtt->connTask = NULL;

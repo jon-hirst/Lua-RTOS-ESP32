@@ -123,8 +123,13 @@ static int ltmr_delay( lua_State* L ) {
 
     /* Use usleep (vTaskDelay sliced, TWDT-fed) so the scheduler can run and a
      * task subscribed to the TWDT is fed during delays longer than the
-     * watchdog timeout (see idf-replacements/newlib/time.c). */
+     * watchdog timeout (see idf-replacements/newlib/time.c).
+     *
+     * The VM lock is released for the whole delay so other Lua tasks
+     * interleave (see sys/lua_adds.inc). */
+    int vm_holds = LuaSuspendVM(L);
     usleep(period * 1000000UL);
+    LuaResumeVM(L, vm_holds);
 
     return 0;
 }
@@ -133,7 +138,9 @@ static int ltmr_delay_ms( lua_State* L ) {
     unsigned int period = luaL_checkinteger( L, 1 );
 
     /* Same rationale as ltmr_delay above. */
+    int vm_holds = LuaSuspendVM(L);
     usleep(period * 1000UL);
+    LuaResumeVM(L, vm_holds);
 
     return 0;
 }
@@ -158,6 +165,10 @@ static int ltmr_delay_us( lua_State* L ) {
     int64_t elapsed = 0;
     int64_t wdt_elapsed = 0;
     unsigned int now = start;
+
+    // The VM lock is released for the whole busy-wait: cycle precision
+    // comes from the ccount deltas, not from holding the scheduler off.
+    int vm_holds = LuaSuspendVM(L);
     while (cycles > 0) {
         start = now;
         now = xthal_get_ccount();
@@ -174,26 +185,41 @@ static int ltmr_delay_us( lua_State* L ) {
         }
         (void)elapsed;
     }
+    LuaResumeVM(L, vm_holds);
 
     return 0;
 }
 
 static int ltmr_sleep( lua_State* L ) {
     unsigned int period = luaL_checkinteger( L, 1 );
+
+    /* See ltmr_delay. */
+    int vm_holds = LuaSuspendVM(L);
     sleep(period);
+    LuaResumeVM(L, vm_holds);
+
     return 0;
 }
 
 static int ltmr_sleep_ms( lua_State* L ) {
     unsigned int period = luaL_checkinteger( L, 1 );
+
+    /* See ltmr_delay. */
+    int vm_holds = LuaSuspendVM(L);
     usleep(period * 1000);
+    LuaResumeVM(L, vm_holds);
+
     return 0;
 }
 
 static int ltmr_sleep_us( lua_State* L ) {
     unsigned int period = luaL_checkinteger( L, 1 );
+
+    /* See ltmr_delay. */
+    int vm_holds = LuaSuspendVM(L);
     usleep(period);
-    
+    LuaResumeVM(L, vm_holds);
+
     return 0;
 }
 

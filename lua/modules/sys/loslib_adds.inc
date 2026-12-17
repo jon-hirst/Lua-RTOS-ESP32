@@ -177,7 +177,11 @@ static int os_sleep(lua_State *L) {
 
     //luaL_deprecated(L, "os.sleep", "cpu.sleep");
 
+    // Suspend across the blocking cpu_sleep (see cpu.c / sys/lua_adds.inc).
+    int vm_holds = LuaSuspendVM(L);
     cpu_sleep(  secs  );
+    LuaResumeVM(L, vm_holds);
+
     return 0;
 }
 

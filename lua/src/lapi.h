@@ -26,15 +26,12 @@
     (L->top.p++, api_check(L, L->top.p <= L->ci->top.p, "stack overflow"))
 
 
-/*
-** macros that are executed whenever program enters the Lua core
-** ('lua_lock') and leaves the core ('lua_unlock')
+/* (Lua-RTOS) lua_lock/lua_unlock are defined once in llimits.h; with
+** CONFIG_LUA_RTOS_LUA_USE_LOCKS they route to the project VM lock
+** (LuaLock/LuaUnlock), otherwise they are no-ops.  Do not redefine them
+** here: a no-op shadow compiles out every core lock point and the VM
+** runs unlocked.
 */
-#if !defined(lua_lock)
-#define lua_lock(L)	((void) 0)
-#define lua_unlock(L)	((void) 0)
-#endif
-
 
 
 /*

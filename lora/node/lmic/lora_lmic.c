@@ -130,6 +130,40 @@ static u1_t setup = 0;
 // Callback function to call when data is received
 static lora_rx *lora_rx_callback = NULL;
 
+// Deferred message dispatch. onEvent's EV_TXCOMPLETE runs in the LMIC
+// runloop, which owns the µs-level RX windows: it must not run Lua nor wait
+// for the VM lock. The payload copy is enqueued to a dedicated dispatcher
+// task, the only Lua participant of the message path.
+#define LORA_RX_QUEUE_LEN 8
+
+typedef struct {
+    lora_rx *cb;     // Callback captured at enqueue time
+    char *payload;   // Hex-string payload copy, freed by the dispatcher
+} lora_rx_msg;
+
+static QueueHandle_t lora_rxq = NULL;
+static TaskHandle_t lora_rx_task = NULL;
+static int lora_rx_ready = 0;
+static struct mtx rx_cb_mtx;  // guards lora_rx_callback registration only
+
+static void lora_rx_dispatcher_task(void *pv) {
+    lora_rx_msg *msg;
+
+    (void)pv;
+
+    for (;;) {
+        if (xQueueReceive(lora_rxq, &msg, portMAX_DELAY) != pdTRUE)
+            continue;
+        if (msg == NULL)
+            continue;
+
+        msg->cb(1, msg->payload);
+
+        free(msg->payload);
+        free(msg);
+    }
+}
+
 // Table for translate numeric datarates to LMIC definitions
 #if CONFIG_LUA_RTOS_LORA_BAND_EU868
 static const u1_t data_rates[] = {
@@ -203,17 +237,38 @@ void onEvent (ev_t ev) {
 		  		  xEventGroupSetBits(loraEvent, evLORA_ACK_NOT_RECEIVED);
 			  }
 		  } else {
-		      if (LMIC.dataLen && lora_rx_callback) {
-				  // Make a copy of the payload and call callback function
-				  u1_t *payload = (u1_t *)malloc(LMIC.dataLen * 2 + 1);
-				  if (payload) {
-					  // Coding payload into an hex string
-					  val_to_hex_string((char *)payload, (char *)&LMIC.frame[LMIC.dataBeg], LMIC.dataLen, 0);
-					  payload[LMIC.dataLen * 2] = 0x00;
+		      if (LMIC.dataLen) {
+		          // Capture the registered callback under rx_cb_mtx (the small
+		          // registration mutex, never the runloop's lora_mtx).
+		          mtx_lock(&rx_cb_mtx);
+		          lora_rx *cb = lora_rx_callback;
+		          mtx_unlock(&rx_cb_mtx);
 
-					  lora_rx_callback(1, (char *)payload);
-				  free(payload);
-				  }
+		          if (cb) {
+		              // Copy the payload and defer the callback to the
+		              // dispatcher task: the runloop must not run Lua.
+		              u1_t *payload = (u1_t *)malloc(LMIC.dataLen * 2 + 1);
+		              if (payload) {
+		                  // Coding payload into an hex string
+		                  val_to_hex_string((char *)payload, (char *)&LMIC.frame[LMIC.dataBeg], LMIC.dataLen, 0);
+		                  payload[LMIC.dataLen * 2] = 0x00;
+
+		                  lora_rx_msg *msg = (lora_rx_msg *)malloc(sizeof(lora_rx_msg));
+		                  if (msg == NULL) {
+		                      free(payload);
+		                      syslog(LOG_ERR, "lora: no memory to defer rx callback");
+		                  } else {
+		                      msg->cb = cb;
+		                      msg->payload = (char *)payload;
+
+		                      if (!lora_rx_ready || (xQueueSend(lora_rxq, &msg, 0) != pdTRUE)) {
+		                          free(msg->payload);
+		                          free(msg);
+		                          syslog(LOG_ERR, "lora: rx dispatcher queue full, message dropped");
+		                      }
+		                  }
+		              }
+		          }
 		      }
 
 		      xEventGroupSetBits(loraEvent, evLORA_TX_COMPLETE);
@@ -634,11 +689,14 @@ driver_error_t *lora_tx(int cnf, int port, const char *data) {
 }
 
 void lora_set_rx_callback(lora_rx *callback) {
-    mtx_lock(&lora_mtx);
-	
+    // Only the small rx_cb_mtx: lora_mtx here could block a Lua task
+    // (already holding the VM lock) behind another task's transmission
+    // wait.
+    mtx_lock(&rx_cb_mtx);
+
     lora_rx_callback = callback;
-    
-	mtx_unlock(&lora_mtx);
+
+    mtx_unlock(&rx_cb_mtx);
 }
 
 // This functions are needed for the LMIC stack for pass
@@ -658,6 +716,24 @@ void os_getDevKey (u1_t* buf) {
 void _lora_init() {
     // Create lora mutex
     mtx_init(&lora_mtx, NULL, NULL, 0);
+
+    // Registration mutex + message dispatcher for the node. If the
+    // dispatcher could not be created (lora_rx_ready == 0), onEvent frees
+    // the payload copies and logs the drops instead of blocking.
+    mtx_init(&rx_cb_mtx, NULL, NULL, 0);
+
+    lora_rxq = xQueueCreate(LORA_RX_QUEUE_LEN, sizeof(lora_rx_msg *));
+    if (lora_rxq != NULL) {
+        if (xTaskCreatePinnedToCore(
+                lora_rx_dispatcher_task, "lora_rx",
+                CONFIG_LUA_RTOS_LUA_THREAD_STACK_SIZE, NULL,
+                CONFIG_LUA_RTOS_LUA_THREAD_PRIORITY, &lora_rx_task,
+                CONFIG_LUA_RTOS_LUA_THREAD_CPU) == pdPASS) {
+            lora_rx_ready = 1;
+        } else {
+            lora_rx_task = NULL;
+        }
+    }
 
     // LMIC need to mantain some information in RTC
     status_set(STATUS_NEED_RTC_SLOW_MEM, 0x00000000);

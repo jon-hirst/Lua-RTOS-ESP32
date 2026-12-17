@@ -73,11 +73,15 @@ static lua_callback_t *callback;
 
 static void on_received(int port, char *payload) {
     if (callback) {
+        // Push + call under the VM lock; runs on the lora_rx dispatcher
+        // task, which holds no driver lock here.
+        luaS_callback_lock(callback);
         // Push argument for the callback's function
         lua_pushinteger(luaS_callback_state(callback), port);
         lua_pushlstring(luaS_callback_state(callback), payload,strlen(payload));
 
         luaS_callback_call(callback, 2);
+        luaS_callback_unlock(callback);
     }
 }
 
@@ -135,10 +139,15 @@ static int llora_attach(lua_State* L) {
 
 	if (type == 0) {
 		// Node
-	    error = lora_setup(band);
-	    if (error) {
-	        return luaL_driver_error(L, error);
-	    }
+    // Node setup blocks in the driver waiting for the LMIC stack
+    // (lora_mtx held across the wait): suspend the VM lock for the whole
+    // call (see sys/lua_adds.inc).
+    int vm_holds = LuaSuspendVM(L);
+    error = lora_setup(band);
+    LuaResumeVM(L, vm_holds);
+    if (error) {
+        return luaL_driver_error(L, error);
+    }
 
 	    is_gateway = 0;
 
@@ -421,7 +430,11 @@ static int llora_get_ReTx(lua_State* L) {
 static int llora_join(lua_State* L) {
 	if (is_gateway) luaL_exception_extended(L, LORA_ERR_NOT_ALLOWED, "only allowed for nodes");
 
+	// Join blocks in the driver until the cycle completes (lora_mtx held
+	// across the wait): suspend the VM lock for the whole call.
+	int vm_holds = LuaSuspendVM(L);
 	driver_error_t *error = lora_join();
+	LuaResumeVM(L, vm_holds);
     if (error) {
         return luaL_driver_error(L, error);
     }
@@ -445,7 +458,12 @@ static int llora_tx(lua_State* L) {
         luaL_error(L, "%d:invalid data", LORA_ERR_INVALID_ARGUMENT);
     }
 
+    // Tx blocks until the whole transmission cycle completes (lora_mtx
+    // held across the wait): suspend the VM lock for the whole call, so no
+    // waiter ever waits on lora_mtx while holding the VM lock.
+    int vm_holds = LuaSuspendVM(L);
     driver_error_t *error = lora_tx(cnf, port, data);
+    LuaResumeVM(L, vm_holds);
     if (error) {
         return luaL_driver_error(L, error);
     }

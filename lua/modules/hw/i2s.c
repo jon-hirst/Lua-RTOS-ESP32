@@ -208,7 +208,11 @@ static int li2s_write(lua_State *L) {
     const char *buf = luaL_checklstring(L, 2, &len);
 
     size_t bytes_written = 0;
+    // A portMAX_DELAY DMA write can park for a long time, so the VM lock
+    // is suspended across it (see sys/lua_adds.inc).
+    int vm_holds = LuaSuspendVM(L);
     esp_err_t err = i2s_channel_write(i2s->handle, buf, len, &bytes_written, portMAX_DELAY);
+    LuaResumeVM(L, vm_holds);
     if (err != ESP_OK) {
         return luaL_error(L, "i2s: write failed (%d)", err);
     }

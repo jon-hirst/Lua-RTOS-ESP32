@@ -645,6 +645,11 @@ void send_file(http_request_handle *request, char *path, struct stat *statbuf) {
 	} else if (is_lua(path)) {
 		fclose(file);
 
+		// The whole entry — prelude pushes, page run and error-report
+		// stack reads — under the VM lock. Worker threads serialize here;
+		// the per-request http_* Lua globals (F09/F12) are not safe if a
+		// page parks at a block point.
+		luaS_callback_lock(http_callback);
 		lua_State *L = luaS_callback_state(http_callback);
 		lua_pushcfunction(L, &http_execute_lua);  /* to call 'http_execute_lua' in protected mode */
 		lua_pushlightuserdata(L, (void*)request);
@@ -659,6 +664,7 @@ void send_file(http_request_handle *request, char *path, struct stat *statbuf) {
 			}
 			send_error(request, 500, "Internal Server Error", NULL, "FATAL ERROR occurred");
 		}
+		luaS_callback_unlock(http_callback);
 		//NOTE: no need to "clean up" the stack here!
 	} else {
 		char *data = calloc(1, HTTP_BUFF_SIZE);

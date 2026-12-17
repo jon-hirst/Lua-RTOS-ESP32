@@ -69,10 +69,13 @@ static void callback_func(int callback, int8_t dir, uint32_t counter, uint8_t bu
 		lua_State *state = luaS_callback_state(cb);
 
 		if (state != NULL) {
+			// Entry under the VM lock.
+			luaS_callback_lock(cb);
 	        lua_pushinteger(state, dir);
 	        lua_pushinteger(state, counter);
 	        lua_pushinteger(state, button);
 	        luaS_callback_call(cb, 3);
+			luaS_callback_unlock(cb);
 		}
 	}
 }

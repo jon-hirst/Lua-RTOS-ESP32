@@ -77,6 +77,9 @@ static void callback_func(int id, sensor_instance_t *instance, sensor_value_t *d
 
     lua_callback_t *callback = (lua_callback_t *)id;
 
+    // The whole entry — table build, pushes, call — under the VM lock.
+    luaS_callback_lock(callback);
+
     // Count properties
     int cnt = 0;
     for(idx=0; idx < SENSOR_MAX_PROPERTIES; idx++) {
@@ -119,6 +122,8 @@ static void callback_func(int id, sensor_instance_t *instance, sensor_value_t *d
     }
 
     luaS_callback_call(callback, 1);
+
+    luaS_callback_unlock(callback);
 }
 
 static void lsensor_setup_prepare( lua_State* L, const sensor_t *sensor, sensor_setup_t *setup) {

@@ -54,6 +54,10 @@ typedef struct {
     int callback;  // Callback reference (in parent thread)
     int lthread;   // Lua thread reference (in parent thread)
     int arg;       // Argument reference (in parent thread)
+    int refcnt;    // Users of this callback: 1 from creation plus one per
+                   // asynchronous dispatcher holding it. Mutated with
+                   // atomic ops; the registry references are released only
+                   // when the count reaches 0.
 } lua_callback_t;
 
 /**
@@ -99,11 +103,35 @@ int luaS_callback_call(lua_callback_t *callback, int args);
 int luaS_callback_call_return(lua_callback_t *callback, int args, int rets);
 
 /**
- * @brief Destroy a callback.
+ * @brief Destroy one user's interest in a callback.
+ *
+ * A callback can outlive its creating object while an asynchronous
+ * dispatcher still holds it; the registry references and the structure
+ * itself are released only when the last user is gone.
  *
  * @param callback A pointer to a callback handler created with the luaS_callback_create
  *                 function.
  */
 void luaS_callback_destroy(lua_callback_t *callback);
+
+/**
+ * @brief Register an extra user of a callback that runs asynchronously.
+ *
+ * @param callback A pointer to a callback handler created with the luaS_callback_create
+ *                 function.
+ */
+void luaS_callback_hold(lua_callback_t *callback);
+
+/**
+ * @brief Lock/unlock the VM for the WHOLE Lua entry made from a foreign
+ *        task, not only the lua_pcall inside luaS_callback_call: the
+ *        argument pushes run on the callback thread's stack while another
+ *        task's GC may traverse it. They nest freely (recursive lock).
+ *
+ * @param callback A pointer to a callback handler created with the luaS_callback_create
+ *                 function.
+ */
+void luaS_callback_lock(lua_callback_t *callback);
+void luaS_callback_unlock(lua_callback_t *callback);
 
 #endif /* _LUA_SYS_H_ */

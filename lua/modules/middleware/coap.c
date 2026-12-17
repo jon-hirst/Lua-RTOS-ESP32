@@ -148,6 +148,10 @@ static void coap_lua_method_handler(coap_context_t  *ctx,
     lcoap_handler_t *h = (lcoap_handler_t *)user_data;
     if (!h || !h->cb) return;
 
+    /* The whole entry — pushes, call, return reads — under the VM lock.
+     * No CoAP lock is held into Lua, so parking cannot deadlock here. */
+    luaS_callback_lock(h->cb);
+
     lua_State *L = luaS_callback_state(h->cb);
 
     /* Arg 1: payload string */
@@ -196,6 +200,8 @@ static void coap_lua_method_handler(coap_context_t  *ctx,
         }
     }
     lua_pop(L, 2);
+
+    luaS_callback_unlock(h->cb);
 }
 
 /* --------------------------------------------------------- server FreeRTOS task */

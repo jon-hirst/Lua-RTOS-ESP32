@@ -164,6 +164,8 @@ static void callback_func(net_event_type_t event_type, net_event_t event_id) {
     }
 
     if (for_us != 0 && callback != NULL) {
+        // Entry under the VM lock.
+        luaS_callback_lock(callback);
         lua_State *state = luaS_callback_state(callback);
 
         lua_createtable(state, 0, 0);
@@ -177,6 +179,7 @@ static void callback_func(net_event_type_t event_type, net_event_t event_id) {
         lua_settable(state, -3);
 
         luaS_callback_call(callback, 1);
+        luaS_callback_unlock(callback);
     }
 }
 

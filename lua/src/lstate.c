@@ -241,6 +241,7 @@ static void preinit_thread (lua_State *L, global_State *g) {
   L->status = LUA_OK;
   L->errfunc = 0;
   L->oldpc = 0;
+  L->vm_lock_depth = 0;  /* (Lua-RTOS) task holds no VM lock yet */
   L->base_ci.previous = L->base_ci.next = NULL;
 }
 

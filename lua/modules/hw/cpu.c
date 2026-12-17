@@ -133,7 +133,13 @@ static int lcpu_board(lua_State *L) {
 
 static int lcpu_sleep(lua_State *L) {
     unsigned int seconds = luaL_checkinteger(L, 1);
+
+    // The VM lock is suspended across the blocking cpu_sleep
+    // (see sys/lua_adds.inc).
+    int vm_holds = LuaSuspendVM(L);
     cpu_sleep(seconds);
+    LuaResumeVM(L, vm_holds);
+
     return 0;
 }
 

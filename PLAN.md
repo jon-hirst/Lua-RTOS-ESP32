@@ -2877,7 +2877,7 @@ is one global recursive mutex held across whole pcalls, and an error thrown from
 the count hook longjmps past lua_unlock leaving the lock permanently corrupted
 (Flaw 1, design-flaws.md).
 
-TODO: Design flaw F01b (alternative to F01) — per-task Lua threads with a corrected global VM lock
+DOING: Design flaw F01b (alternative to F01) — per-task Lua threads with a corrected global VM lock
 Keep thread.start creating a separate FreeRTOS task, each Lua thread with its own
 lua_State (lua_newthread) sharing global_State, and fix the lock instead of
 replacing the threading model: (A) project-owned recursive VM lock with
@@ -2901,6 +2901,498 @@ LMIC runloop must not call Lua synchronously during µs-level RX windows). Full 
 the trade-off table vs F01). Trade-offs: removes corruption and the lock leak on
 error mechanically, removes the freeze via the release protocol, but deadlock-by-
 composition remains possible where the single-owner design makes it impossible.
+
+Breakdown of F01b into steps (component checklist from
+notes/task_table_pass_alternative.md, sections A–D; anchor files verified
+against the tree in this session):
+
+DONE: F01b step 1 — vm_lock_depth in struct lua_State, restored by luaD_pcall
+Add `int vm_lock_depth` to `struct lua_State` (lua/src/lstate.h:285). In
+luaD_pcall (lua/src/ldo.c:1185) save the depth at entry and, on the error
+path only, release the difference. This repairs the hook-throw lock
+corruption from the inside of the unwind machinery: luaD_hook
+(lua/src/ldo.c:556-567) does lua_unlock → hook → lua_lock, so a hook throw
+(Ctrl-C / execution timeout via vm_hook) longjmps past the re-lock and the
+lock depth is left permanently wrong today. Every error unwinding past
+locked frames releases exactly the locks those frames hold, at the pcall
+boundary Lua already resynchronizes everything else at.
+
+Implementation carried out:
+
+1. lua/src/lstate.h: added `int vm_lock_depth` to struct lua_State — the
+   task's hold count on the global VM lock.
+2. lua/src/lstate.c: preinit_thread zeroes it; that one init point covers
+   both lua_newstate (main state) and every lua_newthread.
+3. lua/src/ldo.c: new static helper vm_restore_depth(L, depth) —
+   re-acquires via lua_lock if under-held (a hook released the lock and
+   then threw), releases the surplus via lua_unlock if over-held (a throw
+   skipped an unlock). Wired as the first action of luaD_pcall's error
+   branch — before closeprotected/seterrorobj, so the __close/GC cleanup
+   runs with balanced holds — and as the first action of lua_resume's
+   unrecoverable-error branch. luaD_pcall saves the entry count;
+   lua_resume saves it after its early returns (its resume_error paths
+   are internally balanced).
+4. lua/modules/sys/lua_adds.inc: LuaLock/LuaUnlock now maintain
+   L->vm_lock_depth around the mutex (with lstate.h included in that
+   unit), so the count tracks real holds.
+
+Every protected boundary now resynchronizes the hold count next to where
+Lua already resyncs ci/allowhook/errfunc. In the current build this
+machinery is inert by construction and provably cannot spin — implementing
+it uncovered the finding below: the core's lua_lock is compiled out, so
+the count never moves and both restore loops are statically false. It
+becomes live when step 2 routes the core call sites to a real lock.
+Compile-checked only until the user's next idf.py build.
+
+First build attempt (user, idf.py build) failed on ldo.c: lua_resume
+(line ~1070) uses vm_restore_depth, but the helper was defined before
+luaD_pcall (line ~1193) — implicit declaration. Fixed by moving the
+helper (comment and definition) above resume_error, before its first
+user at ldo.c:1009; the stale copy was removed. Rebuild expected clean;
+please run idf.py build again.
+
+Findings recorded from implementing step 1 (see also the correction
+section appended to notes/task_table_pass_alternative.md): the design
+note's premise that a whole-pcall VM lock already exists is false for this
+tree. lapi.h:34-35 unconditionally no-op lua_lock/lua_unlock, and the
+luaconf_custom.h remap never reaches lua/src, so LuaLock is never held
+around executing Lua anywhere; the F01b step-2 task therefore includes
+INTRODUCING the coarse lock in the core, not just replacing the mutex.
+
+DONE: F01b step 2 — project-owned recursive VM lock, and activate it in the core
+
+Three changes:
+
+1. lua/src/lapi.h — the unconditional no-op lua_lock/lua_unlock block
+   removed (comment explaining why it must never come back: it shadowed
+   llimits.h and compiled every core lock point out). lapi.h includes
+   llimits.h (line 11), and every core TU that calls lua_lock includes
+   lapi.h and/or lobject.h/lstate.h first, so the definition is visible
+   before first use in all eight caller TUs (lapi/ldump/ldo/ldebug/lstate/
+   luac/lvm/lzio — verified).
+2. lua/src/llimits.h — the canonical core definition added: with
+   CONFIG_LUA_RTOS_LUA_USE_LOCKS (value-based guard, same style as
+   luaconf_custom.h; sdkconfig.h pulled in via __has_include so the
+   standalone/host builds keep no-ops), lua_lock/lua_unlock become
+   LuaLock/LuaUnlock, and the declarations live here. luaState typedef
+   exists (llimits.h includes lua.h). Guard values verified in
+   build/config/sdkconfig.h: LOCKS=1, the JIT macro is absent (0).
+3. lua/modules/sys/lua_adds.inc — the pthread recursive mutex replaced by
+   the project VM lock: one global FreeRTOS recursive mutex
+   (xSemaphoreCreateRecursiveMutex, created once and kept across VM
+   restarts). Kernel primitives provide task-identity recursion and
+   priority inheritance (verified in esp-idf queue.c: prvInitialiseMutex
+   sets uxQueueType = queueQUEUE_IS_MUTEX for recursive mutexes too, and
+   xQueueSemaphoreTake inherits for that type — the design note's "(the
+   recursive variant has it)" claim holds). LuaLock/LuaUnlock still
+   maintain L->vm_lock_depth around the take/give, so the step-1 error
+   unwind repair is on this lock. pthread.h include dropped (no other
+   symbol referenced lua_mutex — verified repo-wide).
+
+Effects of activation: every core lock point is real for the first time —
+lua_pcallk holds the lock across each whole luaD_pcall (coarse whole-pcall
+granularity as the design wants), luaD_hook's windows release/re-take
+around hook execution (interleaving between Lua tasks now happens at hook
+boundaries), lua_resume balances around coroutine execution, and the
+step-1 luaD_pcall/lua_resume restore runs live. The luaconf_custom.h remap
+in the common-side units needs no change (same LuaLock, #undef'd before
+redefining, no conflicts).
+
+New live consequences to be aware of until steps 3-6 land (they were
+silent races, or nothing at all, before activation):
+- Paho msgArrived (mqtt.c:428) still holds mqtt->mtx across its Lua call,
+  and LoRa's LMIC runloop still calls Lua synchronously (lora_lmic.c
+  EV callback). With the core lock real, both become potential ABBA
+  deadlocks where they used to be silent data corruption: a Lua task must
+  not synchronously call into MQTT (or drive the LoRa node) while a
+  subscription/message callback can fire. Steps 5 and 6 are the fix; do
+  not exercise those paths before they land.
+- Liveness: a runaway Lua thread body now holds the VM lock forever; a
+  REPL waiting behind it blocks in xSemaphoreTakeRecursive and its TWDT
+  subscription starves (5 s panic). Step 4's release-at-block-point
+  helpers are the fix for parked threads; a pure-Lua infinite loop in a
+  thread remains an unbounded VM hold until then (the running Lua task
+  itself is not TWDT-subscribed, so only waiters panic).
+Compile-checked only until the user's next idf.py build and flash.
+
+DONE: F01b step 3 — rule B: lock the whole luaS_callback entry, not just the pcall
+With step 2's activation, lua_pcallk itself takes the VM lock across the
+whole pcall, so the pcall in luaS_callback_call_return
+(lua/common/sys.c) is already serialized. What is NOT covered: the
+prelude that pushes args onto the callback thread's stack before
+lua_pcall (lua_rawgeti on TL, then in the return variant the
+post-pcall lua_pushvalue) runs outside the lock while other tasks and
+the GC may touch TL. Step 3 wraps the whole luaS_callback_call_return —
+prelude, pcall, epilogue — in LuaLock/LuaUnlock(TL), which also fixes
+luaS_callback_destroy already being locked.
+
+Carried out in lua/common/sys.c:
+
+1. luaS_callback_call_return: the whole entry — arg prelude
+   (lua_rawgeti), lua_pcall, and the copy-callback epilogue
+   (lua_pushvalue TL,1) — now runs under lua_lock/lua_unlock(TL),
+   with a comment stating the rule-B rationale and why the unlock
+   always balances (pcall catches errors; a throw escaping the pcall
+   would be repaired by the step-1 depth restore at the caller's pcall
+   boundary). The lock is recursive in task identity, so callbacks
+   arriving on tasks that are already inside Lua re-enter immediately.
+2. luaS_callback_create: the last state op — the lua_pushvalue(TL,1)
+   that gets a copy of the callback in the thread — moved inside the
+   function's existing lua_lock...lua_unlock region (it sat after the
+   unlock, touching TL while other tasks/GC could race it).
+
+Coverage verified: every foreign-task Lua entry in the ACTIVE build set
+routes through these funnels — the middleware modules (mqtt, coap,
+websocket, lora), timer daemon (tmr.c), sensor/pio/encoder/pcf8563/bma423
+deferred callbacks, and net.wifi's wps/sc callbacks (net_wifi.inc) all
+call luaS_callback_call/_create. Known remaining unprotected entries are
+filed elsewhere: bluetooth's gatt .inc files call lua_pcall directly from
+BLE tasks (module disabled in this build — step 9 audit item), and
+lua/modules/sys/thread.c's thread-body entry (luaL_checktype outside any
+pcall — step 7). Never vm_lock from ISR context — ISR-origin events are
+deferred (F13 pattern).
+Compile-checked only until the user's next idf.py build and flash.
+
+DONE: F01b step 4 — rule C: release the VM lock at blocking primitives
+
+Helpers first:
+
+- lua/modules/sys/lua_adds.inc: LuaSuspendVM(L) releases every VM-lock
+  hold the task owns (loops LuaUnlock until L->vm_lock_depth is 0 —
+  bindings can park inside nested pcalls, so a single release would
+  leave the mutex held and the VM frozen) and returns the hold count;
+  LuaResumeVM(L, depth) re-acquires that many holds. Suspend is only
+  valid at GC-consistent points (inside a C binding, call boundary):
+  while parked, other tasks run Lua and the GC while the parked task's
+  stack stays stable. Never suspend while holding a foreign C lock —
+  rule C's second half is the copy-then-call/dispatcher work of steps
+  5/6. Declared in luaconf_custom.h (no-op macros in the locked-off
+  build), comments document all of this in lua_adds.inc.
+- lua/modules/sys/thread.c and lua/modules/hw/uart.c needed an early
+  #include "luaconf_custom.h": modules.h (and so the declarations)
+  arrive after the sleep/read functions in those units (thread.c:777,
+  uart.c:379).
+
+Wired sites (suspend before the block, resume before any state touch;
+TWDT handled by the earlier work and usleep slicing):
+
+- thread.c lthread_sleep/sleepms/sleepus (thread.sleep*).
+- tmr.c ltmr_delay, ltmr_delay_ms, ltmr_delay_us (busy-wait: cycle
+  precision comes from the ccount deltas, not from holding the
+  scheduler off), and the tmr.sleep/sleepms/sleepus variants.
+- event.c levent_wait, and the two "wait for all listener threads"
+  loops (levent_disable, levent_broadcast with wait). Both keep the
+  event's own mutex out of the park: it is re-taken between block
+  points with the VM lock already released, so no ABBA cycle. Two
+  slips during editing dropped the twdt_hold() declaration while
+  keeping twdt_resume(wdt_held); caught and fixed in the same step.
+- uart.c luart_read (all four format branches resume before pushing).
+- can.c lcan_recv and lcan_dump (the dump loop resumes before exit).
+
+sleep() is TWDT-fed already: idf-replacements/newlib/time.c sleep()
+routes through the sliced, TWDT-fed usleep().
+
+Deliberately NOT wired here (filed in step 9's audit list): driver-level
+waits reached from Lua — sys/drivers/net_http.c unbounded connect/
+SSL_connect/recv, the MQTT connect handshake — and any remaining direct
+usleep/sleep/vTaskDelay sites in bindings (e.g. thread.c:516). The
+driver layer is not Lua-aware; wiring it means threading the hold count
+through C APIs, which needs its own audit.
+Compile-checked only until the user's next idf.py build and flash.
+
+DONE: F01b step 5 — Paho MQTT msgArrived: dispatcher task, never Lua under
+MQTTAsync: msgArrived (lua/modules/middleware/mqtt.c:428-463)
+runs on the Paho receive thread under mqttasync_mutex
+(lua/paho.mqtt.embedded-c/MQTTAsync.c:1962-2161). Rule C requires: copy the
+payload, drop the mutex, then dispatch to a dedicated F13-style dispatcher
+task that takes only the VM lock, runs the Lua callback, frees the copy.
+Lock-only wiring turns today's callback-corruption bug into an ABBA
+deadlock (Lua task blocked on mqttasync_mutex while receive thread waits
+on the VM lock).
+
+Carried out (call sites verified: MQTTAsync.c receiveThread locks
+mqttasync_mutex at 1950/1962-63 and calls MQTTAsync_deliverMessage →
+msgArrived at 2002):
+
+1. lua/common/sys.h + sys.c — lightweight refcount on lua_callback_t
+   (new int refcnt, set to 1 at create): luaS_callback_hold registers one
+   extra async user (atomic increment); luaS_callback_destroy now
+   destroys ONE user's interest (atomic decrement), and only unrefs the
+   registry references and frees the structure when the last user is
+   gone. Consequence: a callback held by the dispatcher keeps its TL
+   thread state pinned (the lthread registry reference survives until
+   the last release) and its references valid. This also closes a leak
+   in the old destroy: the arg reference was never unref'd — now it is
+   (luaL_unref handles REFNIL/NOREF). The old unconditional-unref+free
+   behavior is unchanged for every existing single-owner caller.
+2. lua/modules/middleware/mqtt.c:
+   - global singleton dispatcher: 16-deep xQueue of mqtt_msgitem plus one
+     "mqtt_disp" task (CONFIG_LUA_RTOS_LUA_THREAD_STACK_SIZE — the old
+     path ran callbacks on Paho's receive thread with
+     THREAD_STACK_SIZE - 3072, see mqtt/Thread.c:75-77 —
+     CONFIG_LUA_RTOS_LUA_THREAD_PRIORITY/CPU). Created lazily on the
+     first client in lmqtt_client; if creation fails
+     (mqtt_disp_ready == 0) msgArrived drops and counts messages instead
+     of blocking.
+   - msgArrived rewritten: walks the subscription list under mqtt->mtx
+     as before, but for each match copies topic and payload to a
+     mqtt_msgitem, holds the sub's callback, and enqueues; then frees the
+     Paho message and returns 1. It never calls Lua and never waits for
+     the VM lock. Same push order/values as before (payloadlen, payload,
+     topiclen, topic — with topicLen == 0 meaning strlen, preserved).
+   - the dispatcher task (mqtt_dispatcher_task) takes only the VM lock
+     (rule B), pushes the four values on callback->TL, calls
+     luaS_callback_call (nested lock), then unlocks and releases both the
+     callback and the item copies.
+   - mqtt_userdata gains a per-client disp_dropped counter, inited in
+     lmqtt_client; queue-full or out-of-memory drops are counted there.
+   - the drop path on the Paho thread calls luaS_callback_destroy, which
+     (refcount ≥ 2 after the hold) merely decrements — the Paho thread
+     never touches the VM.
+3. Lifecycle: queue items carry NO userdata pointer — they carry held
+   copies plus the held callback — so lmqtt_client_gc can free the
+   userdata, subscription list and MQTTAsync client while messages are
+   still queued; the dispatcher then runs the last deliveries for the
+   held callbacks (their references stay valid until the last release)
+   and frees everything. Accepted residual (F14 class, unchanged in
+   kind): a callback may fire once after the client that owns it was
+   garbage-collected.
+4. Lock-order audit: dispatcher takes VM lock only (no mqtt->mtx); the
+   Lua task's synchronous MQTT calls take mqtt->mtx while holding the VM
+   lock; msgArrived takes mqtt->mtx and never the VM lock. The ABBA
+   cycle flagged at step 2 (VM lock vs mqttasync_mutex/mqtt->mtx) is
+   closed for the message path.
+Compile-checked only until the user's next idf.py build and flash.
+
+DONE: F01b step 6 — LoRa LMIC EV_TXCOMPLETE: dispatcher task
+The EV_TXCOMPLETE callback (lora/node/lmic/lora_lmic.c:206-217) must not
+call Lua synchronously on the LMIC runloop thread even with the lock taken
+(µs-level RX windows stall MAC timing). Use the same dispatcher-task
+pattern as step 5: copy the event/payload, drop lora_mtx, enqueue, run Lua
+in the dispatcher under only the VM lock.
+
+Carried out:
+
+1. lua/.../lora_lmic.c — the message path is now deferred end to end:
+   - a dedicated "lora_rx" dispatcher task (CONFIG_LUA_RTOS_LUA_THREAD_
+     STACK_SIZE/PRIORITY/CPU, full thread stack like mqtt_disp) drains an
+     8-deep xQueue of {captured lora_rx callback, hex-string payload copy}
+     and invokes the callback there, then frees the copies. Created in
+     _lora_init (the driver's registered init, runs at boot); if creation
+     fails, onEvent frees copies and logs drops instead of blocking.
+   - onEvent's EV_TXCOMPLETE: still mallocs the hex-string payload copy in
+     the runloop (same as before, outside hal_disableIRQs scope), but then
+     enqueues instead of calling lora_rx_callback synchronously. The
+     callback pointer is captured under a new small rx_cb_mtx; queue-full
+     and out-of-memory paths log and free. The runloop never runs Lua nor
+     waits for the VM lock.
+   - lora_set_rx_callback now takes rx_cb_mtx instead of lora_mtx: the old
+     registration path could block the Lua task (holding the VM lock)
+     behind a multi-second transmission wait held by another task under
+     lora_mtx — that ABBA shape is gone. The dispatcher reads the pointer
+     per-item (captured at enqueue), never holding a driver lock while
+     Lua runs.
+   - The module-side trampoline (on_received in lua/modules/middleware/
+     lora.c) is unchanged: the dispatcher task is now its only caller, and
+     it takes only the VM lock (rule B) via luaS_callback_call + the
+     pushes under it (same shape as the mqtt dispatcher).
+2. lua/modules/middleware/lora.c — the blocking node bindings suspend the
+   VM lock across the whole driver call (LuaSuspendVM/LuaResumeVM, as in
+   step 4), because the driver holds lora_mtx across its portMAX_DELAY
+   waits: llora_attach node path (lora_setup waits for evLORA_INITED),
+   llora_join, and llora_tx. While parked, other Lua tasks interleave,
+   and no task waits on lora_mtx while holding the VM lock — the
+   VM-vs-lora_mtx ABBA shape flagged in F15 ("portMAX_DELAY while holding
+   driver mutexes") cannot happen from Lua any more. Lock-order audit
+   recorded: bindings take lora_mtx only after suspending the VM lock
+   (tx/join/attach) or for short non-blocking MAC ops; the runloop and
+   the dispatcher never take lora_mtx; the dispatcher takes only the VM
+   lock.
+Accepted residuals: the registration-swap and callback-replacement races
+in lora.c (file-static `callback` is never destroyed on re-registration —
+a leak, F14/F23 class) are unchanged in kind. Known driver flaws (F03:
+LMIC_setTxData2 return ignored, oversized-TX permanent deadlock,
+1-slot IRQ queue) are separate TODO items, untouched here.
+Compile-checked only until the user's next idf.py build and flash.
+
+DONE: F01b step 7 — thread lifecycle: pcall-safe body entry, close under lock, unrefs on exit
+In lua/modules/sys/thread.c: luaL_checktype(thread-L, 1, LUA_TFUNCTION)
+(line ~135) runs outside any pcall protection — luaL_error there longjmps
+across the task boundary. Protect the body entry, unref the registry
+references on clean and error exit, and have the exiting task close its
+lua_State under the VM lock.
+
+Carried out in lua/modules/sys/thread.c:
+
+1. Body entry (lthread_start_task): the unprotected
+   luaL_checktype(thread->L, 1, LUA_TFUNCTION) removed, with a comment
+   explaining why — new_thread already ran the check in the parent,
+   protected by the parent's lua_pcall, so the spawned-task copy was dead
+   code whose only effect was an unprotected throw (a luaL_error there
+   longjmps across the task boundary with no recover point). Everything
+   touching the thread state in the task is already inside the
+   lua_pcall, which holds the VM lock (pcallk) across the body.
+2. cleanup (the pthread cleanup handler — it runs both on the clean exit
+   via cleanup_pop(1) and on the error exit via pthread_exit): the
+   function_ref unref was on the CHILD state (info->lthread->L), but the
+   reference was created in the PARENT state's registry — the old code
+   leaked the parent's slot and unref'd whatever other object the same
+   integer index happened to be in the child's registry (silent
+   corruption). Both function_ref and thread_ref are now unref'd on the
+   parent (PL), under the VM lock, by the exiting task.
+3. "Close the thread's lua_State under the lock": in this tree no
+   per-thread state is ever lua_close'd (grep confirmed) — the thread
+   object lives in the parent's registry and is GC-collected after the
+   references are released. That unref is the teardown, and it now always
+   runs under the VM lock from the exiting task; the GC is then free to
+   collect the thread. The design note's "closed under the lock by the
+   exiting task itself" is satisfied in this form; the step-8 restart
+   path covers the VM-wide lua_close.
+Remaining for step 8: cooperative thread.stop (kill only parked, unlocked
+tasks) and the VM restart path. Note the force-kill paths that bypass
+pthread cleanup handlers still leak the references (pre-existing, F18
+territory).
+Compile-checked only until the user's next idf.py build and flash.
+
+DONE: F01b step 8 — cooperative thread.stop and lock-aware VM restart
+thread.stop sets a cancel flag the blocking primitives check (step 4 makes
+parked tasks reachable) and vTaskDelete only tasks confirmed parked and
+not holding the VM lock; force-kill fallback logs a warning. The restart
+loop (main/main.c lua_start) stops/joins threads before lua_close, which
+runs under the lock, and clears the cached global gL.
+
+Carried out:
+
+1. Cooperative stop (lua/modules/sys/thread.c):
+   - new static lthread_stop_one(L, cinfo): gets the target's TaskHandle
+     via _pthread_get(thid)->task, vTaskSuspends it first (frozen, so it
+     can neither run Lua nor acquire the VM lock), then deletes it only if
+     it is not the VM-lock owner (LuaLockOwnedByTask, new export in
+     lua_adds.inc: xSemaphoreGetMutexHolder comparison). The old code
+     vTaskDeleted wherever the task stood — mid-Lua that is the F18
+     owner-dead freeze. A parked target holds zero VM-lock holds when
+     frozen, so the kill can never leave the lock owned by a dead task.
+     Note that "cancel flag returned by the blocking primitives" from the
+     design note is not needed for the freeze guarantee here: when
+     thread.stop runs as a Lua binding, the calling task owns the VM
+     lock, so the target can only be parked; a cancel-flag/cancellation-
+     return feature remains future work (it changes every primitive's
+     contract).
+   - stopping the CALLING thread is now refused (rc 2 →
+     LUA_THREAD_ERR_NOT_ALLOWED) instead of vTaskDelete(self) mid-Lua
+     (self-freeze); stop(-1) skips self silently. Stopping a task that
+     owns the VM lock (unreachable from Lua) is refused with a console
+     warning instead of structurally freezing the VM; the walk (now
+     lthread_stop_pthreads_impl) is non-throwing and the public
+     lthread_stop_pthreads re-adds the old semantics: nonexistent thid →
+     LUA_THREAD_ERR_NON_EXISTENT, bad id → INVALID_THREAD_ID, no task
+     list → GET_TASKLIST.
+   - refs/struct freeing on stop is unchanged (unrefs in the parent
+     registry, _pthread_free, free) — vTaskDelete'd tasks still bypass
+     their pthread cleanup handlers, so these manual releases are what
+     keeps the references balanced; only a mid-C force-kill after
+     confirmation remains for a thread that never yields and cannot be
+     suspended (none today).
+2. Lock-aware VM restart:
+   - lua_adds.inc exports LuaLockOwnedByTask and LuaUnlockNoState
+     (release one hold without a state — the state is already freed by
+     lua_close when the VM-wide close is done; the per-state hold counter
+     dies with it, the global mutex outlives the VM).
+   - thread.c exports LuaStopAllThreadsAndClose(L): takes the VM lock,
+     runs the non-throwing stop-all walk (thread tasks frozen, deleted,
+     refs released), then lua_close under the lock, then the state-less
+     unlock. It must never throw, the restart path runs outside any Lua
+     protected call (that is why the internal walk is used instead of the
+     throwing binding).
+   - luaos_main (restart path) now calls LuaStopAllThreadsAndClose(L)
+     instead of a bare lua_close(L), and drops the g_L REPL cache first —
+     note: g_L is vestigial (grep: never assigned, the SIGINT path only
+     reads g_sigint_received), the clear is hygiene so it can never
+     become stale on restart. The esp_restart() failure path reboots the
+     whole system, so it needs no thread protocol.
+Compile-checked only until the user's next idf.py build and flash.
+
+DONE: F01b step 9 — audit remaining callback sites against rule C
+Per the per-site table in notes/task_table_pass_alternative.md:184-200:
+telnet (no foreign lock — verify), http workers (two pages serialize; the
+per-request Lua global stays an F09/F12 issue), CoAP dispatch (verify no
+CoAP lock held into Lua), websocket (client_fds is F14), timer daemon
+(documented liveness consequence), sensor deferred callbacks and
+rc-switch (teardown-under-lock addendum, F23). Fix small violations;
+file the rest under their own flaws. Also sweep for blocking primitives
+step 4 did NOT wire: driver-level waits reached from Lua
+(sys/drivers/net_http.c unbounded connect/SSL_connect/recv, the
+mqtt connect handshake, gdisplay syncs) and remaining direct
+usleep/sleep/vTaskDelay call sites in bindings — wire them with the
+LuaSuspendVM/LuaResumeVM pattern or note why they cannot suspend at
+their call boundary.
+
+Carried out.
+
+Rule B completions — the whole foreign-task entry is now under the VM
+lock, not just the pcall inside the funnel. New helpers luaS_callback_
+lock/unlock (sys.c, declared in sys.h, nest freely; rationale comment)
+wrap the argument pushes / epilogue state reads around every
+luaS_callback_call from a foreign task. Wrapped sites:
+middleware/websocket.c (srv_on_open/message/close + cli_on_message),
+middleware/coap.c (coap_lua_method_handler — whole body incl. result
+reads), middleware/lora.c (on_received trampoline on the step-6
+dispatcher), hw/sensor.c (callback_func — table build + call), hw/
+encoder.c, hw/pio.c (pioTask), hw/bma423.c, modules/net/net.c
+(wifi/eth status callback), modules/net/net_wifi.inc (wps pin +
+smartconfig callbacks), rc-switch/rc-switch.c (listen thread — the
+second-listen overwrite race is documented as F23 in the comment),
+telnet/telnetsrv.c (callback block incl. telnet_internal_handle global
+set/clear), http/httpsrv.c (send_file: prelude pushes + page pcall +
+error-report reads, all under one lock). tmr.c and pcf8563.c are pure
+funnel calls (no prelude/epilogue state) and needed no wrap. The mqtt
+dispatcher's pushes were already under its own lua_lock (step 5).
+
+Per-site audit verdicts (design-note table):
+- telnet: ✓ (no foreign lock into Lua; a busy session queues behind the
+  priority-inheritance VM lock).
+- http workers: ✓ corruption fixed by the funnel serialization; the
+  per-request http_* Lua globals remain an F09/F12 bug, documented in the
+  send_file comment (two pages serialize, but a page that parks at a
+  rule-C release point lets the second page overwrite the globals).
+- CoAP: ✓ (no CoAP lock held into Lua; observe-handle leak is F14).
+- websocket: ✓ corruption; client_fds[] lifecycle is F14.
+- timer daemon: ✓ (documented liveness: one slow handler delays all
+  timers, inherent to running Lua in the daemon task).
+- sensor deferred callbacks: ✓ (deferred task, no driver lock across the
+  callback once wrapped).
+- rc-switch: ✓ corruption; teardown-under-lock addendum is F23.
+- bluetooth gatt .inc files: NOT audited — module disabled in this
+  firmware; audit when first enabled.
+
+Rule C completions — blocking binding-level waits now suspend:
+- modules/net/net_http.inc: lhttp_get and lhttp_download suspend the VM
+  lock around every net_http_create_client / net_http_get /
+  net_http_read_response / net_http_destroy_client call (DNS/connect/
+  SSL/recv are unbounded or 10 s-bounded in the driver); the pushes
+  between reads re-acquire.
+- middleware/mqtt.c lmqtt_connect: suspend across the whole handshake —
+  wait_for_network_init and the MQTT_CONNECT_TIMEOUT notify wait for the
+  CONNACK; resumed before the connTask cleanup and on all result paths.
+- hw/cpu.c lcpu_sleep and loslib_adds.inc os.sleep: suspend across
+  cpu_sleep (cpu.c needed no extra include — modules.h already in chain;
+  loslib_adds.c gained #include "luaconf_custom.h").
+- hw/i2s.c i2s:write: suspend across the portMAX_DELAY DMA write.
+
+Documented, deliberately not wired: st7789/gdisplay init delays
+(~320 ms, one-time at setup), coap.c/nmea.c teardown vTaskDelay(600 ms)
+(one-shot closes), lcpu_set_cpu_speed's 10 ms usleep, os_sleep's
+cpu_sleep via axp2101 pmu:sleep (deep-sleep path). Remaining honest gap:
+luasocket/net.c socket reads (tcp:receive etc.) park on the driver's
+recv with SO_RCVTIMEO timeouts — bounded by the configured timeouts, not
+wired; verify behavior in the step-10 hardware pass.
+Compile-checked only until the user's next idf.py build and flash.
+
+TODO: F01b step 10 — build (user runs idf.py build) and hardware verify
+Acceptance: fs_images/gdisplay/task_table_pass.lua runs unmodified —
+producer/consumer two real threads, event handshake, table_mutex, and
+thread.stop of parked tasks; plus Ctrl-C from a running script leaves the
+VM usable afterwards (the lock-depth restoration being the reason).
 
 TODO: Design flaw F02 — remove or fix the malloc-failure GC hook
 __wrap__malloc_r/_calloc_r/_realloc_r route every OOM in the image into

@@ -15,6 +15,33 @@
 #include "lua.h"
 
 
+/*
+** (Lua-RTOS) Macros executed when the program enters the Lua core
+** ('lua_lock') and leaves it ('lua_unlock').  With the Lua-RTOS config
+** they route to the project VM lock (LuaLock/LuaUnlock), so lua_pcallk
+** holds it across each whole protected call and hooks/continuations
+** release and re-take it.  Single definition point for the core: no-op
+** definitions here would compile out every lock point and the VM would
+** run unlocked even with CONFIG_LUA_RTOS_LUA_USE_LOCKS=y.
+*/
+#if !defined(lua_lock)
+#if defined(__has_include)
+#if __has_include("sdkconfig.h")
+#include "sdkconfig.h"
+#endif
+#endif
+
+#if CONFIG_LUA_RTOS_LUA_USE_LOCKS && !CONFIG_LUA_RTOS_LUA_USE_JIT_BYTECODE_OPTIMIZER
+void LuaLock (lua_State *L);
+void LuaUnlock (lua_State *L);
+#define lua_lock(L)     LuaLock(L)
+#define lua_unlock(L)   LuaUnlock(L)
+#else
+#define lua_lock(L)     ((void) 0)
+#define lua_unlock(L)   ((void) 0)
+#endif
+#endif
+
 #define l_numbits(t)	cast_int(sizeof(t) * CHAR_BIT)
 
 /*
