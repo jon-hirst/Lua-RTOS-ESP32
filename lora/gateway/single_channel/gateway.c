@@ -140,6 +140,11 @@ static TaskHandle_t lora_dio_task = NULL;       // DIO deferred-handler task
 static int up_socket = -1;
 static int down_socket = -1;
 
+// 1 while the gateway is running; cleared first by lora_gw_unsetup to make
+// every task reach its exit point cooperatively instead of being deleted
+// mid-flight
+static volatile int gw_running = 0;
+
 // Server address
 static struct sockaddr_in sever_addr;
 
@@ -333,8 +338,16 @@ static void rx_mode() {
 static void lora_dio_deferred_handler(void *arg) {
     uint8_t dio;
     for (;;) {
-        if (xQueueReceive(lora_dio_q, &dio, portMAX_DELAY) != pdTRUE)
+        // Bounded wait: on timeout the task checks the running flag and
+        // exits cooperatively, so unsetup never has to delete a task that
+        // is blocked on a queue it is about to delete
+        if (xQueueReceive(lora_dio_q, &dio, 100 / portTICK_PERIOD_MS) != pdTRUE) {
+            if (!gw_running) {
+                lora_dio_task = NULL;
+                vTaskDelete(NULL);
+            }
             continue;
+        }
 
         uint8_t flags = get_irq_flags();
         if (!flags)
@@ -420,6 +433,11 @@ static void ttn_up_task(void *arg) {
     char *buff_pos;
 
     for(;;) {
+        if (!gw_running) {
+            lora_ttn_up_task = NULL;
+            vTaskDelete(NULL);
+        }
+
         time_t t = time(NULL);
         struct tm tmr, *stm;
         stm = _localtime(&t, &tmr);
@@ -547,6 +565,11 @@ static void ttn_down_task(void *arg) {
     uint64_t last_alive = 0;
 
     for(;;) {
+        if (!gw_running) {
+            lora_ttn_down_task = NULL;
+            vTaskDelete(NULL);
+        }
+
         // Compute elapsed time since last alive message
         struct timeval now;
         gettimeofday(&now, NULL);
@@ -764,6 +787,10 @@ driver_error_t *lora_gw_setup(int band, const char *host, int port, int frequenc
     }
 
     if (!lora_dio_task) {
+        // Tasks created below check this flag on every wake; it must be
+        // set before any task exists or they exit immediately
+        gw_running = 1;
+
         BaseType_t xReturn = xTaskCreatePinnedToCore(lora_dio_deferred_handler, "loradio",
             CONFIG_LUA_RTOS_LUA_THREAD_STACK_SIZE, NULL,
             CONFIG_LUA_RTOS_LUA_THREAD_PRIORITY + 1,
@@ -925,6 +952,35 @@ driver_error_t *lora_gw_setup(int band, const char *host, int port, int frequenc
 }
 
 void lora_gw_unsetup() {
+    // 1) Stop new work. Detach the DIO interrupts first — they are the
+    //    only posters into lora_dio_q, so nothing posts into a queue this
+    //    function is about to delete. Then tell the tasks to exit: the DIO
+    //    task leaves on its next 100 ms queue timeout, the ttn tasks on
+    //    their next wake (the rx-queue wait times out at 1 s, the down
+    //    task's recvfrom at 200 ms via SO_RCVTIMEO).
+    gw_running = 0;
+
+    #if CONFIG_LUA_RTOS_LORA_DIO0 >= 0
+    gpio_isr_detach(CONFIG_LUA_RTOS_LORA_DIO0);
+    #endif
+    #if CONFIG_LUA_RTOS_LORA_DIO1 >= 0
+    gpio_isr_detach(CONFIG_LUA_RTOS_LORA_DIO1);
+    #endif
+    #if CONFIG_LUA_RTOS_LORA_DIO2 >= 0
+    gpio_isr_detach(CONFIG_LUA_RTOS_LORA_DIO2);
+    #endif
+
+    // 2) Bounded wait for the cooperative exits (up to ~2 s)
+    int wait;
+    for (wait = 0; wait < 20; wait++) {
+        if (!lora_ttn_up_task && !lora_ttn_down_task && !lora_dio_task) {
+            break;
+        }
+        vTaskDelay(100 / portTICK_PERIOD_MS);
+    }
+
+    // 3) Straggler fallback (deterministic exit should have won by now;
+    //    we cannot wait forever)
     if (lora_ttn_up_task) {
         vTaskDelete(lora_ttn_up_task);
         lora_ttn_up_task = NULL;
@@ -940,6 +996,7 @@ void lora_gw_unsetup() {
         lora_dio_task = NULL;
     }
 
+    // 4) Queues: owners gone, posters detached. Delete them only here.
     if (lora_rx_q) {
         vQueueDelete(lora_rx_q);
         lora_rx_q = NULL;
@@ -950,6 +1007,7 @@ void lora_gw_unsetup() {
         lora_dio_q = NULL;
     }
 
+    // 5) Sockets: no task uses them anymore
     if (up_socket >= 0) {
         close(up_socket);
         up_socket = -1;

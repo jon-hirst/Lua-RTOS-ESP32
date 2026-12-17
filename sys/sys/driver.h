@@ -278,6 +278,21 @@ driver_error_t *driver_error(const driver_t *driver, uint32_t code, const char *
 void _driver_init();
 char *driver_target_name(const driver_t *target_driver, int target_unit, const char *tag);
 
+/**
+ * @brief Run the destroy function registered for the named driver
+ *        (registered with DRIVER_DESTROY). Silently does nothing when the
+ *        driver exists but has no destroy, or the name is unknown.
+ *
+ * @param name Driver name.
+ */
+void driver_destroy(const char *name);
+
+/**
+ * @brief Run the destroy function of every driver that registered one,
+ *        in .driver_destroy section order.
+ */
+void _driver_destroy_all();
+
 #define DRIVER_SECTION(s) __attribute__((used,unused,section(s)))
 
 #define DRIVER_PASTER_WITH_SEP(x,y,z) x##y##z
@@ -315,5 +330,26 @@ const DRIVER_SECTION(DRIVER_TOSTRING(.drivers)) driver_t DRIVER_CONCAT(driver_,l
 
 #define DRIVER_REGISTER_LUA_ERRORS(lname) \
     {LSTRKEY("error"), LROVAL( ((LUA_REG_TYPE *)((&DRIVER_CONCAT_WITH_SEP(lname,_,error_map)) + 1)) )},
+
+/**
+ * @brief Opt-in teardown phase for a driver.
+ *
+ * The DRIVER_REGISTER_* macros provide the setup phase only; a driver that
+ * can be torn down registers a destroy function here, collected into the
+ * .driver_destroy linker section and run by driver_destroy() /
+ * _driver_destroy_all(). The destroy function owns releasing everything the
+ * driver's units hold — per-unit locks (via driver_unlock_all), queues,
+ * tasks, attached ISRs — and is idempotent (it must tolerate being called
+ * twice, e.g. from an error path and from teardown).
+ *
+ * Example: DRIVER_DESTROY(UART, uart, uart_destroy);
+ */
+typedef struct {
+    const struct driver *driver;
+    void (*destroy)();
+} driver_destroy_t;
+
+#define DRIVER_DESTROY(name, lname, destroyf) \
+const DRIVER_SECTION(DRIVER_TOSTRING(.driver_destroy)) driver_destroy_t DRIVER_CONCAT(lname,_driver_destroy) = {&DRIVER_CONCAT(driver_,lname), destroyf};
 
 #endif

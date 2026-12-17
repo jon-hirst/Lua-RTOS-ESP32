@@ -137,13 +137,13 @@ static const char * const names[] = {
 // UART array
 struct uart uart[NUART] = {
     {
-        0, NULL, 0, 115200, PTHREAD_MUTEX_INITIALIZER, CONFIG_LUA_RTOS_UART0_RX,CONFIG_LUA_RTOS_UART0_TX,
+        0, NULL, 0, 115200, PTHREAD_MUTEX_INITIALIZER, NULL, CONFIG_LUA_RTOS_UART0_RX,CONFIG_LUA_RTOS_UART0_TX,
     },
     {
-        0, NULL, 0, 115200, PTHREAD_MUTEX_INITIALIZER, CONFIG_LUA_RTOS_UART1_RX,CONFIG_LUA_RTOS_UART1_TX,
+        0, NULL, 0, 115200, PTHREAD_MUTEX_INITIALIZER, NULL, CONFIG_LUA_RTOS_UART1_RX,CONFIG_LUA_RTOS_UART1_TX,
     },
     {
-        0, NULL, 0, 115200, PTHREAD_MUTEX_INITIALIZER, CONFIG_LUA_RTOS_UART2_RX,CONFIG_LUA_RTOS_UART2_TX,
+        0, NULL, 0, 115200, PTHREAD_MUTEX_INITIALIZER, NULL, CONFIG_LUA_RTOS_UART2_RX,CONFIG_LUA_RTOS_UART2_TX,
     },
 };
 
@@ -594,7 +594,7 @@ driver_error_t *uart_setup_interrupts(int8_t unit) {
     uint32_t reg_val = 0;
 	uint32_t mask = UART_RXFIFO_TOUT_INT_ENA_M | UART_FRM_ERR_INT_ENA_M | UART_RXFIFO_FULL_INT_ENA_M;
 
-	esp_intr_alloc(UART_INTR_SOURCE(unit), 0, uart_rx_intr_handler, (void *)((uint32_t)unit), NULL);
+	esp_intr_alloc(UART_INTR_SOURCE(unit), 0, uart_rx_intr_handler, (void *)((uint32_t)unit), &uart[unit].intr);
 
 	WRITE_PERI_REG(UART_INT_CLR_REG(unit), 0x1ff);
 
@@ -825,12 +825,67 @@ int uart_is_setup(int unit) {
     return ((uart[unit].flags & UART_FLAG_INIT) && (uart[unit].flags & UART_FLAG_IRQ_INIT));
 }
 
+/*
+ * Tear down one UART unit: stop interrupts (and free the allocated handle —
+ * esp_intr_alloc's result was discarded before, so it could never be
+ * released), stop the port, release every hardware lock the unit holds
+ * (RX/TX GPIO pins), and delete the RX queue (setup recreates it).
+ *
+ * Idempotent: safe to call twice, on an un-setup unit, or from a driver
+ * destroy pass.
+ */
+static void uart_teardown_unit(int unit) {
+	if (unit < 0) {
+	    return;
+	}
+
+    // Disable and free interrupts
+	if (uart[unit].flags & UART_FLAG_IRQ_INIT) {
+		WRITE_PERI_REG(UART_INT_ENA_REG(unit), 0);
+		WRITE_PERI_REG(UART_INT_CLR_REG(unit), 0x1ff);
+
+		if (uart[unit].intr) {
+			esp_intr_free(uart[unit].intr);
+			uart[unit].intr = NULL;
+		}
+
+		uart[unit].flags &= ~UART_FLAG_IRQ_INIT;
+	}
+
+    // Stop the port
+	WRITE_PERI_REG(UART_CONF0_REG(unit), 0);
+
+	uart[unit].flags &= ~UART_FLAG_INIT;
+
+#if CONFIG_LUA_RTOS_USE_HARDWARE_LOCKS
+	// Release the hardware locks this unit holds (RX/TX GPIO pins)
+	driver_unlock_all(UART_DRIVER, unit);
+#endif
+
+    // Delete the RX queue; setup recreates it
+	if (uart[unit].q) {
+		vQueueDelete(uart[unit].q);
+		uart[unit].q = NULL;
+		uart[unit].qs = 0;
+	}
+}
+
 void uart_stop(int unit) {
 	int cunit = 0;
 
 	for(cunit = 0;cunit < NUART; cunit++) {
 		if ((unit == -1) || (cunit == unit)) {
-		    WRITE_PERI_REG(UART_CONF0_REG(cunit), 0);
+			uart_teardown_unit(cunit);
 		}
 	}
 }
+
+/*
+ * Driver-level teardown for the opt-in destroy registry: every unit, for a
+ * future uninit feature that does not even have to find uart_stop.
+ */
+static void uart_destroy(void) {
+	uart_stop(-1);
+}
+
+DRIVER_DESTROY(UART,uart,uart_destroy);

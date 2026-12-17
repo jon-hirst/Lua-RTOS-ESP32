@@ -161,6 +161,30 @@ deleted (`gateway.c:927-961,948-951`). Every future "close/uninit" feature must
 rediscover what to release. This is the generator of the largest PLAN.md
 category ("locks/handles not released on every path").
 
+**Fixed (F05, framework + two worst cases implemented; census continues)**
+The teardown convention now exists: a driver registers an optional destroy
+function into the `.driver_destroy` linker section (`DRIVER_DESTROY(lname,
+destroyf)` in driver.h — zero touch for the ~40 registration sites),
+collected with a null terminator in `sys/ld/lua_rtos.ld` and run by
+`driver_destroy(name)` / `_driver_destroy_all()` in driver.c. The contract
+is on the macro: the destroy function owns releasing what its units hold
+(locks via `driver_unlock_all`, queues, tasks, ISRs) and must be idempotent.
+Implemented: **uart** — `uart_stop` is a real per-unit teardown (IRQ handle
+stored in the new `struct uart.intr` and esp_intr_free'd — the handle was
+discarded before, CONF0 stopped, RX queue deleted, flags cleared, and
+`driver_unlock_all` releasing the RX/TX GPIO locks; previously uart held 2
+locks and released 0), with a driver-level `uart_destroy` registered.
+**LoRa single-channel gateway** — `lora_gw_unsetup` detaches the DIO ISRs
+before deleting the queues their ISR posts into (the deleted-queue send),
+exits the three tasks cooperatively (`gw_running` flag, bounded queue wait
+in the DIO task, flag checks on each wake — the ttn waits already time out),
+then deletes the queues and only then closes the sockets. Remaining census
+(explicit, each closed when its uninit feature is implemented): CAN, eth,
+ili9341/st7735/st7789/tm1637/pcd8544/owire/MCP23S17/adc/dac still release
+nothing; displays are not yet tearable; the other servers' vTaskDelete-of-
+blocked-tasks teardowns (http/telnet/websocket) belong to F10/F14's
+conventions.
+
 ## 6. The return-value/error convention conflates three meanings of NULL — and `driver_error()` structurally returns "success" on internal OOM
 
 - `net_http_get` returns NULL on transport/header error with uninitialised

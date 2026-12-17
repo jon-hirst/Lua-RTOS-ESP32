@@ -3715,6 +3715,87 @@ Drivers are registered but never torn down (permanently held GPIO locks, display
 not tearable); servers tear down via vTaskDelete of blocked tasks and delete
 queues their ISRs still post into; each future uninit feature must rediscover
 what to release (Flaw 5).
+Scope note (investigated): the full census (20+ drivers, all servers) is not
+one step — the deliverable is the framework teardown convention plus the
+audit's two concrete worst cases wired end to end; every further driver adds
+its own destroy entry as its uninit is implemented.
+
+DONE: F05 step 1 — framework teardown phase: opt-in destroy registry (sys/sys/driver.h, sys/sys/driver.c, sys/ld/lua_rtos.ld)
+Carried out. driver_destroy_t {driver, destroy} + a DRIVER_DESTROY(lname,
+destroyf) macro emitting into a new .driver_destroy linker section (same
+used,unused trick as .drivers) — zero touch for the ~40 existing
+DRIVER_REGISTER_END sites. sys/ld/lua_rtos.ld collects .driver_destroy with
+a null terminator (symbol driver_destroyrefs); driver.c iterates it and
+exposes driver_destroy(name) and _driver_destroy_all(). The contract is
+documented on the macro: the destroy function owns releasing what its units
+hold (locks via driver_unlock_all, queues, tasks, ISRs) and must be
+idempotent, since error-path teardowns and a final teardown can both run it.
+A driver with no registered destroy logs it at DEBUG instead of failing.
+A .driver_destroy linker section (same idiom as .drivers and .sensors) holding
+struct driver_destroy { const driver_t *driver; void (*destroy)(void); },
+populated by a new DRIVER_DESTROY(lname, destroyf) macro — zero touch for the
+~40 existing DRIVER_REGISTER_END sites. lua_rtos.ld gains the section with a
+null terminator; driver.c gains the iteration: driver_destroy(const char
+*name) runs the named driver's destroy entry, _driver_destroy_all() runs
+every registered one. The destroy function itself owns releasing what its
+units hold (locks via the existing driver_unlock_all, tasks, queues, ISRs);
+the framework provides the convention and the entry points, drivers provide
+the specifics. Entry points are public for future uninit features.
+
+DONE: F05 step 2 — uart: make uart_stop a real teardown (sys/drivers/uart.c, sys/drivers/uart.h)
+Carried out. struct uart gained an intr handle field and the positional
+initializers gained the matching NULL; uart_setup_interrupts now stores the
+esp_intr_alloc handle it used to discard. uart_stop keeps its unit==-1
+all-units signature and now runs a per-unit teardown: INT_ENA disabled and
+the IRQ handle esp_intr_free'd (previously impossible), CONF0 stopped,
+UART_FLAG_IRQ_INIT/INIT cleared, RX queue deleted (setup recreates it on
+queue growth / re-setup) and driver_unlock_all(UART_DRIVER, unit) releasing
+the RX/TX GPIO locks — the audit's uart 2/0 census. Idempotent, so it is
+safe on un-setup units and double calls. A driver-level uart_destroy loops
+all units and is registered with DRIVER_DESTROY(UART,uart,uart_destroy).
+Note: tearing down the console UART stops its interrupts too (explicit
+choice of a future uninit feature, not something any current path does).
+uart_stop today only writes CONF0=0 and never releases the RX/TX GPIO locks
+the audit counts as uart 2/0, and the IRQ handle from esp_intr_alloc is
+discarded so it cannot ever be freed. struct uart gains an intr handle field,
+uart_setup_interrupts stores it; uart_stop becomes a per-unit teardown:
+disable INT_ENA, esp_intr_free the handle, stop the port, clear
+UART_FLAG_IRQ_INIT/INIT, delete the RX queue (it is recreated by setup) and
+driver_unlock_all(UART_DRIVER, unit) to release everything the unit holds.
+The unit==-1 all-units semantics are preserved. A driver-level destroy loops
+all units and is registered via DRIVER_DESTROY, so the future uninit feature
+does not even need to find uart_stop.
+
+DONE: F05 step 3 — LoRa single-channel gateway: tear down what it creates (lora/gateway/single_channel/gateway.c)
+Carried out. A volatile gw_running flag set 1 before any gateway task exists
+(the tasks exit immediately otherwise) and cleared first by lora_gw_unsetup.
+New teardown order: DIO0/1/2 gpio_isr_detach first — the only poster path
+into lora_dio_q is gone before the queue is deleted (the old code deleted
+the queue with ISRs still attached); tasks exit cooperatively — the DIO
+task's portMAX_DELAY wait became a 100 ms wait with a stop check, ttn_up
+checks the flag each 1 s wake and ttn_down each 200 ms recvfrom timeout
+(SO_RCVTIMEO), each clearing its own handle and vTaskDelete(NULL);
+unsetup waits bounded (~2 s in 100 ms steps) for all handles to clear,
+falls back to vTaskDelete of a straggler (cannot wait forever — documented),
+then deletes lora_rx_q/lora_dio_q and finally closes the sockets (after the
+tasks stopped using them — the old order closed sockets under live tasks).
+lora_gw_unsetup deletes lora_dio_q while dio_intr_handler may still post into
+it (ISRs never detached) and vTaskDelete's the ttn tasks, which are blocked
+in recvfrom (lwIP state) or on the queue. New order: a running flag cleared
+first; gpio_isr_detach on DIO0/1/2 before anything else stops the only post
+path into lora_dio_q; the tasks get cooperative exits — the DIO task's
+portMAX_DELAY queue wait becomes a bounded wait with a stop check, the ttn
+tasks check the flag on each wake (the rx queue wait already times out at
+1 s, the down task's recvfrom has SO_RCVTIMEO) and exit via
+vTaskDelete(NULL); then unsetup waits, bounded, for the task handles to
+clear before deleting the queues, falling back to vTaskDelete of a straggler
+(deterministic-exit miss is documented, cannot wait forever). ISRs detached,
+sockets closed as before.
+
+DOING: F05 step 4 — compile check and close out
+User runs idf.py build. Update the Flaw 5 section in notes/design-flaws.md
+with the convention + the two implemented teardowns + the remaining census
+(explicit list of drivers still without destroys), move steps to DONE.
 
 TODO: Design flaw F06 — one error model: NULL must mean one thing
 NULL conflates no-error, no-data and success (net_http_get, net_http_read_response,

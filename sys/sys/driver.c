@@ -69,6 +69,10 @@ static struct mtx driver_mtx;
 // Drivers are registered in their soure code file using DRIVER_REGISTER macro
 extern const driver_t drivers[];
 
+// This is provided by linker
+// Driver teardown functions are registered with DRIVER_DESTROY
+extern const driver_destroy_t driver_destroyrefs[];
+
 const driver_t *driver_get_by_name(const char *name) {
 	const driver_t *cdriver;
 
@@ -432,5 +436,44 @@ void _driver_init() {
             cdriver->init();
         }
         cdriver++;
+    }
+}
+
+static void _driver_destroy_one(const driver_t *driver) {
+    const driver_destroy_t *cdestroy = driver_destroyrefs;
+    int found = 0;
+
+    while (!found && (cdestroy->driver)) {
+        if (cdestroy->driver == driver) {
+            if (cdestroy->destroy) {
+                found = 1;
+                cdestroy->destroy();
+            }
+        }
+
+        cdestroy++;
+    }
+
+    if (!found) {
+        syslog(LOG_DEBUG, "driver %s has no destroy", driver->name);
+    }
+}
+
+void driver_destroy(const char *name) {
+    const driver_t *driver = driver_get_by_name(name);
+    if (driver) {
+        _driver_destroy_one(driver);
+    }
+}
+
+void _driver_destroy_all() {
+    const driver_destroy_t *cdestroy = driver_destroyrefs;
+
+    while (cdestroy->driver) {
+        if (cdestroy->destroy) {
+            cdestroy->destroy();
+        }
+
+        cdestroy++;
     }
 }

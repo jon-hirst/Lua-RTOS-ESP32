@@ -74,6 +74,7 @@
 #include "freertos/queue.h"
 
 #include "esp_rom_uart.h"
+#include "esp_intr_alloc.h"
 #include "rom/ets_sys.h"
 #include "soc/uart_reg.h"
 #include "soc/io_mux_reg.h"
@@ -88,6 +89,7 @@ struct uart {
     uint16_t         qs;        // Queue size
     uint32_t         brg;       // Baud rate
     pthread_mutex_t  mtx;		// Mutex
+    intr_handle_t    intr;      // RX interrupt handle, from uart_setup_interrupts
     int8_t           rx;
     int8_t           tx;
 };

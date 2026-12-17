@@ -26,6 +26,14 @@ SECTIONS {
     KEEP(*(.driver_error))
     KEEP(*(.driver_error_map))
 
+    /* This is the array for opt-in driver teardown functions registered
+     * with DRIVER_DESTROY */
+    . = ALIGN(4);
+    driver_destroyrefs = ABSOLUTE(.);
+    KEEP(*(.driver_destroy))
+    LONG(0) LONG(0)
+    LONG(0) LONG(0)
+
     /* This is the array for sensors available in Lua RTOS build */
     . = ALIGN(4);
     sensors = ABSOLUTE(.);
