@@ -3394,11 +3394,87 @@ producer/consumer two real threads, event handshake, table_mutex, and
 thread.stop of parked tasks; plus Ctrl-C from a running script leaves the
 VM usable afterwards (the lock-depth restoration being the reason).
 
-TODO: Design flaw F02 — remove or fix the malloc-failure GC hook
+DONE: Design flaw F02 — remove or fix the malloc-failure GC hook
 __wrap__malloc_r/_calloc_r/_realloc_r route every OOM in the image into
 __garbage_collector, which runs luaC_fullgc twice with no VM lock from arbitrary
 tasks, re-enters since GC allocates, and targets the PSRAM Lua heap while the
 failing internal-RAM pool is never the one freed (Flaw 2).
+Decision (user): FIX the hook. sdkconfig has SPIRAM_USE_MALLOC=y with
+ALWAYSINTERNAL=16384, so large mallocs (and small ones when internal RAM is
+full) come from the PSRAM pool the GC can free — the hook is fixable, not
+worthless. Lua's own allocations already have lauxlib/lmem emergency GC and
+bypass _malloc_r entirely; the hook exists only for non-Lua OOMs.
+
+DONE: F02 step 1 — VM-lock helpers for non-Lua contexts (lua_adds.inc, luaconf_custom.h, luaos_main)
+Carried out. lua/modules/sys/lua_adds.inc: LuaTryLockRaw(int ms) — raw timed
+xSemaphoreTakeRecursive of vm_mutex, recursive-safe, never touches
+L->vm_lock_depth, pairs with the existing LuaUnlockNoState(); LuaVMActive()/
+LuaVMInactive() wrapping one file-static flag set in LuaLockInit and cleared in
+luaos_main just before LuaStopAllThreadsAndClose. luaconf_custom.h declares
+all three in the locks branch (with the ownership-rule comment) and stubs them
+0/void in the no-locks branch, so the GC hook silently disables there instead
+of link-failing; the no-locks branch of lua_adds.inc stubs LuaVMInactive too
+(luaos_main calls it unconditionally).
+New in lua/modules/sys/lua_adds.inc, inside the locks branch:
+LuaTryLockRaw(int ms) — raw timed xSemaphoreTakeRecursive of vm_mutex that
+never touches L->vm_lock_depth (a wrong-task depth decrement would corrupt the
+LuaSuspendVM accounting for the state a foreign thread thinks it owns); paired
+releases go through the existing LuaUnlockNoState(). LuaVMActive()/
+LuaVMInactive() — one static flag set in LuaLockInit and cleared in luaos_main
+just before LuaStopAllThreadsAndClose, so the GC hook never dereferences the
+cached gL in the VM-restart dead zone. luaconf_custom.h declares the three in
+the locks branch and stubs them (returns 0 / void) in the no-locks branch —
+there the hook silently disables instead of link-failing.
+
+DONE: F02 step 2 — rewrite __garbage_collector (sys/syscalls/common.c)
+Carried out. New order in __garbage_collector: ISR check (kept) →
+LuaVMActive() gate (no live state in boot/teardown/restart dead zone — never
+reach for possibly-freed cached gL) → atomic re-entry guard (file-static
+gc_in_progress, __atomic_test_and_set ACQUIRE / __atomic_clear RELEASE: the
+GC's own allocations go through the wraps and must not restart the GC, and
+concurrent OOMing tasks can't run two GCs) → pvGetLuaState() → raw bounded
+LuaTryLockRaw(20 ms) that never touches L->vm_lock_depth, recursive so an OOM
+in the VM-owner task takes immediately → re-check LuaVMActive() with the lock
+held (closes the park-during-shutdown race: the shutdown path clears the flag
+while still holding the mutex, then releases after the state is gone) →
+luaC_fullgc(L,1) twice with 1 ms delays (emergency semantics, matching lmem.c
+tryagain) → LuaUnlockNoState() release. Every bail-out path clears the flag.
+common.c gains #include "luaconf_custom.h" (lua/common is a public include
+dir of the lua component, which sys REQUIRES). The three wrap hooks and their
+malloc-retry loops are unchanged.
+ISR check (kept), then LuaVMActive() gate, an atomic re-entry guard
+(__atomic_test_and_set on a file-static flag — luaC_fullgc's own allocations
+must never re-run the GC), then LuaTryLockRaw with a bounded wait (~20 ms — a
+task holding a foreign lock the VM owner needs escapes at timeout and its
+allocation simply fails), then luaC_fullgc(L,1) twice with a 1 ms delay
+between (emergency semantics, matching lmem.c's tryagain), LuaUnlockNoState()
+after. The wrap hooks and their malloc-retry loops stay unchanged. common.c
+gains #include "luaconf_custom.h". Race note found during step 1: after
+acquiring the raw lock, RE-check LuaVMActive() — a GC task can pass the first
+check and block on the mutex during shutdown; the flag is cleared while the
+locker is still held, so the re-check is race-free and prevents a fullgc on a
+freed state.
+
+DONE: F02 step 3 — wire the shutdown gate and audit the httpsrv direct call
+Carried out. LuaVMInactive() is called in luaos_main immediately before
+LuaStopAllThreadsAndClose(L) (wired during step 1 — noted here for
+traceability). Verified against the call flow that when http_execute_lua runs
+under send_file, send_file already holds the VM lock for the whole entry
+(luaS_callback_lock around the prelude pushes, the luaS_callback_call page
+run and the error-report reads), so the direct __garbage_collector() call in
+httpsrv.c's pre-load path takes the raw VM mutex recursively and immediately,
+runs the GC on the live state, and needs no code change — only an F02 comment
+was added at the call site. Behavior of that path is unchanged.
+
+DONE: F02 step 4 — compile check and close out
+The user ran idf.py build — passed. The Flaw 2 section in
+notes/design-flaws.md carries the fix summary plus the correction to the
+audit's "ineffective by construction" claim (PSRAM_USE_MALLOC=y with
+ALWAYSINTERNAL=16384 means large mallocs — and small ones when internal RAM
+is full — come from PSRAM, so the Lua-heap GC can genuinely rescue those
+OOMs). All four F02 steps closed. Compile-verified only: the hook's OOM path
+cannot be exercised without a real system-level OOM, so no hardware test was
+targeted for it.
 
 TODO: Design flaw F03 — LoRa LMIC node: restore critical sections and error routing
 LMIC_HAL_INTERRUPTS compiled out removes LMIC's only critical section; ignored

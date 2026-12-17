@@ -18,6 +18,20 @@
 	int  LuaLockOwnedByTask(void *task);
 	void LuaUnlockNoState(void);
 
+	/*
+	 * Raw VM-mutex access for non-Lua contexts that must serialise
+	 * with the VM but must NOT touch any lua_State's vm_lock_depth — a
+	 * depth change from the wrong task corrupts the LuaSuspendVM accounting
+	 * for a state other threads believe they hold. Pair the take with a
+	 * LuaUnlockNoState() release, exactly.
+	 * LuaTryLockRaw returns 1 on success, 0 on timeout/before init.
+	 * LuaVMActive is 1 only while a VM is open and not in its shutdown
+	 * dead zone (see LuaLockInit/LuaVMInactive in lua_adds.inc).
+	 */
+	int  LuaTryLockRaw(int ms);
+	int  LuaVMActive(void);
+	void LuaVMInactive(void);
+
 	#undef  lua_lock
 	#define lua_lock(L)          LuaLock(L)
 	#undef  lua_unlock
@@ -33,6 +47,11 @@
 	#define LuaResumeVM(L,d)  ((void)0)
 	#define LuaLockOwnedByTask(t)   (0)
 	#define LuaUnlockNoState()      ((void)0)
+	/* No VM lock in this build: the malloc-failure GC hook silently
+	 * disables itself instead of entering the VM unlocked. */
+	#define LuaTryLockRaw(ms)       (0)
+	#define LuaVMActive()           (0)
+	#define LuaVMInactive()         ((void)0)
 #endif
 
 #undef  LUA_PROMPT

@@ -53,6 +53,19 @@ heap corruption waiting to happen, not a patchable bug. It is also ineffective
 by construction: the Lua heap is in PSRAM (`lauxlib.c:1051-1059`), so the
 failing internal-RAM pool is never the one the GC frees.
 
+**Fixed with a correction to the "ineffective by construction" claim** — `CONFIG_SPIRAM_USE_MALLOC=y` with
+`SPIRAM_MALLOC_ALWAYSINTERNAL=16384` means large `malloc`s (and small ones
+when internal RAM is full) are served from PSRAM, so a GC that frees the Lua
+heap *can* rescue real OOMs; the decision was to fix, not remove. Now
+(`sys/syscalls/common.c`) the hook: gates on `LuaVMActive()` (boot/teardown/
+VM-restart dead zone), holds an atomic re-entry guard, serialises with the VM
+via `LuaTryLockRaw(20 ms)` — a raw recursive take that never touches
+`L->vm_lock_depth` — re-checks liveness after the take (closes the
+park-during-shutdown race), then runs `luaC_fullgc(L,1)` twice and releases
+via `LuaUnlockNoState()`. Every bail-out leaves the allocation simply failing.
+Lua's own allocations already emergency-collect in `lmem.c` and never pass
+through `_malloc_r`.
+
 ## 3. LoRa node: LMIC's critical sections were compiled out, and the driver has a verified permanent deadlock
 
 - `#define LMIC_HAL_INTERRUPTS 0` (`lmic_hal.c:63`) makes

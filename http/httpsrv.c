@@ -526,6 +526,9 @@ static int http_execute_lua (lua_State *L) {
 
 				if (heap_caps_get_free_size(MALLOC_CAP_DEFAULT) < statbuf.st_size*3) {
 					//free heap might still be too low to load the file, so call the emergency GC before trying to load
+					//__garbage_collector serialises with the VM itself (raw recursive
+					//take, immediate here — we already hold the lock for the whole entry)
+					//and re-checks the VM during its own shutdown/restart dead zone.
 					__garbage_collector();
 				}
 

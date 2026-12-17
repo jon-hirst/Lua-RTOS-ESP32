@@ -85,6 +85,12 @@ extern int threadInited;
  * longjmps. */
 static SemaphoreHandle_t vm_mutex = NULL;
 
+/* 1 while a VM is open and not in its shutdown dead zone. The malloc-failure
+ * GC hook (__garbage_collector) keys on this: in the window between
+ * "VM closed" and the next LuaLockInit the cached global state (gL) may
+ * already be freed, so the hook must not reach for it. */
+static int lua_vm_active = 0;
+
 void LuaLockInit(lua_State *L) {
     (void)L;
 
@@ -92,6 +98,16 @@ void LuaLockInit(lua_State *L) {
      * when no task still holds it (see LuaStopAllThreadsAndClose). */
     if (vm_mutex == NULL)
         vm_mutex = xSemaphoreCreateRecursiveMutex();
+
+    lua_vm_active = 1;
+}
+
+void LuaVMInactive(void) {
+    lua_vm_active = 0;
+}
+
+int LuaVMActive(void) {
+    return (vm_mutex != NULL) && lua_vm_active;
 }
 
 void LuaLock(lua_State *L) {
@@ -141,12 +157,25 @@ int LuaLockOwnedByTask(void *task) {
 void LuaUnlockNoState(void) {
     xSemaphoreGiveRecursive(vm_mutex);
 }
+
+/*
+ * Timed raw take of the VM mutex for non-Lua contexts (the
+ * malloc-failure GC hook): recursive-safe when the calling task is already
+ * the holder (e.g. the http worker running a page), never touches any
+ * lua_State's vm_lock_depth, and can never hang its caller — pair the
+ * success with a LuaUnlockNoState() release.
+ */
+int LuaTryLockRaw(int ms) {
+    return (vm_mutex != NULL) &&
+           (xSemaphoreTakeRecursive(vm_mutex, pdMS_TO_TICKS(ms)) == pdTRUE);
+}
 #else
 #define LuaLockInit(L)
 #define LuaLock(L)
 #define LuaUnlock(L)
 #define LuaSuspendVM(L)   (0)
 #define LuaResumeVM(L,d)  ((void)0)
+#define LuaVMInactive()   ((void)0)
 #endif
 
 static void get_prompt (lua_State *L, int firstline, char *path) {
@@ -350,6 +379,10 @@ int luaos_main (void) {
   // the VM lock (see LuaStopAllThreadsAndClose). The cached REPL state for
   // the SIGINT path is dropped first so it can never touch the dying VM.
   g_L = NULL;
+  // From here until the next LuaLockInit the global Lua state is
+  // dying: make the malloc-failure GC hook bail out instead of running
+  // luaC_fullgc on a state that may already be freed.
+  LuaVMInactive();
   LuaStopAllThreadsAndClose(L);
 
   return (result && status == LUA_OK) ? EXIT_SUCCESS : EXIT_FAILURE;
