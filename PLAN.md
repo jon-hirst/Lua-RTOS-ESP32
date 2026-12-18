@@ -4073,11 +4073,140 @@ OOM (was free() on GC memory + double unlock).
 User runs idf.py build. Update the Flaw 7 section in notes/design-flaws.md
 with the fix summary, move steps 1-4 to DONE.
 
-TODO: Design flaw F08 — split the vm_hook watchdogs apart
+DONE: Design flaw F08 — split the vm_hook watchdogs apart
 One count hook conflates SIGINT flag, wall-clock timeout, TWDT feeding and forced
 yield with file-static global state: SIGINT consumed by the wrong thread, wall-
 clock timeout counts blocking C calls, TWDT fed only in bytecode so any slow C
 path panics, vTaskDelay holds the VM lock (Flaw 8).
+
+The split rule: each watchdog gets its own firing condition, its own state and
+its own policy. SIGINT is aimed at one VM. The exec timeout counts bytecode
+time, frozen while the task is parked in a blocking primitive. The TWDT
+subscription exists exactly while bytecode executes. The forced yield is a
+cheap scheduler yield per hook fire, with the VM lock released for a tick only
+periodically. All four hang off the brackets LuaSuspendVM/LuaResumeVM already
+export: every blocking primitive suspends through them, so they are the one
+place where "not executing bytecode" is recorded.
+
+Carried out across five steps: vm_hook now guards SIGINT with L == g_L; the
+exec timeout is a bytecode-time accumulator (REPL-VM only) frozen by
+lua_exec_pause/resume called from LuaSuspendVM/LuaResumeVM; LuaSuspendVM
+parks and LuaResumeVM restores the calling task's TWDT subscription with
+per-task nesting serialized by the VM lock, and vm_hook feeds only when
+actually subscribed; every hook fire now taskYIELD()s and only every 10th
+fire releases the VM lock for one tick (at a GC-consistent boundary),
+ending the every-fire vTaskDelay(1) under the lock. Flaw 8 section in
+notes/design-flaws.md updated.
+
+The split rule: each watchdog gets its own firing condition, its own state and
+its own policy. SIGINT is aimed at one VM. The exec timeout counts bytecode
+time, frozen while the task is parked in a blocking primitive. The TWDT
+subscription exists exactly while bytecode executes. The forced yield is a
+cheap scheduler yield per hook fire, with the VM lock released for a tick only
+periodically. All four hang off the brackets LuaSuspendVM/LuaResumeVM already
+export: every blocking primitive suspends through them, so they are the one
+place where "not executing bytecode" is recorded.
+
+DONE: F08 step 1 — SIGINT consumed only by the VM it is aimed at (lua/modules/sys/lua_rtos_main.c)
+Carried out. vm_hook consumes g_sigint_received and raises "interrupted!"
+only when it fires on the REPL state (L == g_L). Inherited hooks in
+background Lua threads (thread.new creates its state with lua_newthread)
+no longer eat the flag — the interrupt survives until a hook of the REPL
+state itself fires, even when the REPL task is parked in a blocking C call
+at Ctrl-C time. Coroutines created by the script itself now leave the flag
+untouched too (their hook runs with the coroutine state); their error
+propagation path is unchanged.
+
+DONE: F08 step 2 — exec timeout counts bytecode time, and pauses in C (lua/modules/sys/lua_rtos_main.c)
+Carried out. The wall-clock start-time comparison is replaced with an
+accumulator: g_exec_elapsed_us, fed at every hook fire on the REPL state
+(one esp_timer_get_time() per 50,000 instructions), reset by
+lua_reset_exec_timer before each docall/dofile. lua_exec_pause/resume
+freeze and unfreeze the accumulator and are called from LuaSuspendVM/
+LuaResumeVM — the brackets every blocking primitive already runs through —
+so tmr.delay(60), network reads and any other parked C time no longer
+count. Because the hook's timer section runs with L == g_L, a long-running
+background thread no longer counts toward the REPL's timeout. With
+CONFIG_LUA_RTOS_LUA_USE_LOCKS off, the pause/resume brackets don't exist
+and the accumulator simply keeps counting (same exposure as the old
+start-time comparison).
+
+DONE: F08 step 3 — the TWDT subscription exists exactly while bytecode runs (lua/modules/sys/lua_rtos_main.c, lua/modules/sys/lua_adds.inc)
+Carried out. LuaSuspendVM now parks the calling task's TWDT subscription
+(wdt_park_hold: esp_task_wdt_delete if subscribed, per-task nesting depth
+in a static {task, depth} table serialized by the VM lock — every
+park/resume runs while the caller holds it) and LuaResumeVM restores it
+(wdt_park_resume: esp_task_wdt_add only when the entry is found, symmetric
+with hold). Tasks that were never subscribed never become subscribed.
+vm_hook feeds with esp_task_wdt_status(NULL) == ESP_OK as the guard, and
+feeds only while bytecode executes. The hook's own 1-tick VM-lock release
+(step 4) parks and restores within itself. The REPL's prompt-time
+manual unsubscribe stays (input reading goes through no suspend bracket).
+Policy consequence: a slow or long BLOCKING path can no longer trip the
+TWDT (its subscription not held while parked); a VM spinning in bytecode
+without feeds still does, for post-mortem diagnosis. Reviewed every
+LuaSuspendVM call site for a throw between suspend and resume: all
+resume before any luaL_* call, so the park depth and pause depth cannot
+leak on an error longjmp today; the contract comment on LuaSuspendVM
+states that its bracket must not be broken by a throw.
+
+DONE: F08 step 4 — forced yield split from the 1-tick delay (lua/modules/sys/lua_rtos_main.c)
+Carried out. Every hook fire now calls taskYIELD() — gives an
+equal-priority task a slot and holds nothing — and every 10th fire
+(LUA_IDLE_RELEASE_EVERY) releases the VM lock for one tick with
+LuaSuspendVM/LuaResumeVM + vTaskDelay(1): idle tasks (and their TWDT
+subscriptions) and lower-priority tasks run on the release core every
+release, a cadence orders of magnitude inside the 5 s TWDT window. The
+release happens at a count-hook boundary,
+a GC-consistent point. The old code held the VM lock across a full
+vTaskDelay(1) at EVERY fire (25–100 ms), stalling every other Lua thread
+each time. With CONFIG_LUA_RTOS_LUA_USE_LOCKS off the release degrades to
+a plain vTaskDelay(1).
+Hooks are inherited by lua_newthread, so a background Lua thread's vm_hook
+fired first and consumed g_sigint_received, cancelling the REPL's interrupt.
+Guard: the hook checks L == g_L (the REPL state) before consuming or raising.
+
+TODO: F08 step 2 — exec timeout counts bytecode time, and pauses in C (lua/modules/sys/lua_rtos_main.c)
+The wall-clock timer counts tmr.delay(60) or a long network read. Replace
+the start-time comparison with an accumulator fed by the hook (one
+esp_timer_get_time() per 50,000 instructions), paused/resumed by
+LuaSuspendVM/LuaResumeVM — the brackets every blocking primitive already
+runs through. The timer stays REPL-VM only (L == g_L), so a long-running
+background thread no longer counts toward the REPL's timeout.
+
+TODO: F08 step 3 — the TWDT subscription exists exactly while bytecode runs (lua/modules/sys/lua_rtos_main.c)
+Today the Lua task is subscribed permanently and fed only from the hook, so
+any slow C path panics a healthy system. LuaSuspendVM parks the calling
+task's subscription (esp_task_wdt_delete) and LuaResumeVM re-subscribes,
+per-task with a nesting depth (a static {task, depth} table serialized by
+the VM lock: all park/resume operations run while the caller holds it);
+esp_task_wdt_status guards the feed in the hook and no-ops for tasks that
+were never subscribed. The REPL's own prompt-time unsubscribe stays.
+
+TODO: F08 step 4 — forced yield split from the 1-tick delay (lua/modules/sys/lua_rtos_main.c)
+vTaskDelay(1) at every hook fire (every 25-100 ms) holds the VM lock for a
+full tick and starves every other Lua thread once per fire. Replace with
+taskYIELD() at every fire (does not block, holds nothing), and every Nth
+fire releases the VM lock for one tick via LuaSuspendVM/LuaResumeVM + 
+vTaskDelay(1) — idle tasks get a run interval an order of magnitude inside
+the 5 s TWDT window, and the release happens at a count-hook boundary,
+which is a GC-consistent point.
+
+DONE: F08 step 5 — compile check and close out
+The user ran idf.py build — passed. The Flaw 8 section in
+notes/design-flaws.md carries the fix summary. All five F08 steps closed.
+Compile-verified only; hardware-exercisable checks: Ctrl-C while a
+background thread runs its own loop (was eaten by the wrong hook),
+os.timeout(3) with a tmr.delay(2) inside the loop (was a guaranteed
+timeout; now only bytecode time counts), a long network read with the
+timeout armed (no longer trips it), a blocking C call longer than 5 s
+(tmr.delay, event wait — was a TWDT panic, now its subscription is
+parked), a bytecode-only spin loop under os.timeout (still panics on TWDT
+starvation for post-mortem diagnosis, and still times out on bytecode
+time), and VM-lock sharing between the REPL and background threads
+(each hook fire yields without holding a delay under the lock).
+User runs idf.py build. Update the Flaw 8 section in notes/design-flaws.md,
+move the steps to DONE.
 
 TODO: Design flaw F09 — replace the HTTP server parser with a framing state machine
 1 024-byte buffer with byte-at-a-time recv, strtok_r, truncation as framing

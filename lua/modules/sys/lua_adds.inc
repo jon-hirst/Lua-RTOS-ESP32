@@ -123,15 +123,93 @@ void LuaUnlock(lua_State *L) {
 }
 
 /*
+ * TWDT parking: see sys/twdt.h — the Lua task's subscription to the Task
+ * Watchdog Timer exists exactly while bytecode executes. LuaSuspendVM
+ * removes it before the task parks in a blocking primitive and
+ * LuaResumeVM restores it after, so a legitimate long blocking call can
+ * never starve its (not-fed) subscription, while a VM left spinning in
+ * bytecode without a feed point still trips the watchdog.
+ *
+ * Per-task nesting depth table. Every operation runs with the VM lock held
+ * by the calling task (LuaSuspendVM acts before releasing its holds,
+ * LuaResumeVM after re-acquiring them), so the global VM mutex serializes
+ * all table access:
+ *
+ *   hold:  first suspend for a subscribed task deletes the subscription,
+ *          deeper suspends just count; if the table is full the
+ *          subscription is left in place (behaviour falls back to today's:
+ *          a long park may trip the watchdog)
+ *   resume: only re-subscribes when the entry is found, symmetric with hold
+ */
+#define WDT_PARK_SLOTS 16
+typedef struct { TaskHandle_t task; int depth; } wdt_park_t;
+static wdt_park_t wdt_parks[WDT_PARK_SLOTS];
+
+static void wdt_park_hold (void) {
+    TaskHandle_t t = xTaskGetCurrentTaskHandle();
+    int i;
+
+    for (i = 0; i < WDT_PARK_SLOTS; i++) {
+        if (wdt_parks[i].task == t) {
+            // Deeper nesting: the subscription is already deleted
+            wdt_parks[i].depth++;
+            return;
+        }
+    }
+
+    if (esp_task_wdt_status(NULL) != ESP_OK) {
+        // This task was never subscribed: never create one here
+        return;
+    }
+
+    for (i = 0; i < WDT_PARK_SLOTS; i++) {
+        if (wdt_parks[i].task == NULL) {
+            esp_task_wdt_delete(NULL);
+            wdt_parks[i].task = t;
+            wdt_parks[i].depth = 1;
+            return;
+        }
+    }
+
+    // Table full: leave the subscription in place (see above)
+}
+
+static void wdt_park_resume (void) {
+    TaskHandle_t t = xTaskGetCurrentTaskHandle();
+    int i;
+
+    for (i = 0; i < WDT_PARK_SLOTS; i++) {
+        if (wdt_parks[i].task == t) {
+            if (--wdt_parks[i].depth <= 0) {
+                wdt_parks[i].task = NULL;
+                wdt_parks[i].depth = 0;
+                esp_task_wdt_add(NULL);
+            }
+            return;
+        }
+    }
+
+    // No recorded park for this task: subscribe nothing here
+}
+
+/*
  * Release every VM-lock hold this task owns for the duration of a blocking
  * primitive, and re-acquire them after. Call ONLY at GC-consistent points
  * (inside a C binding, at a call boundary): while parked, other tasks may
  * run Lua and the GC. Never suspend while holding a foreign C lock, and
  * never wait on the VM lock while holding one — tasks that run Lua under a
  * library mutex must copy the payload and dispatch instead.
+ *
+ * While parked, the calling task's TWDT subscription is removed (wdt_park
+ * above) and the execution-timer accumulator is frozen (lua_exec_pause in
+ * lua_rtos_main.c): blocked-in-C time is neither watchdog time nor
+ * execution-timeout time.
  */
 int LuaSuspendVM(lua_State *L) {
     int depth = L->vm_lock_depth;
+
+    lua_exec_pause();
+    wdt_park_hold();
 
     while (L->vm_lock_depth > 0)
         LuaUnlock(L);
@@ -142,6 +220,9 @@ int LuaSuspendVM(lua_State *L) {
 void LuaResumeVM(lua_State *L, int depth) {
     while (L->vm_lock_depth < depth)
         LuaLock(L);
+
+    wdt_park_resume();
+    lua_exec_resume();
 }
 
 /* 1 if the global VM lock is currently owned by 'task'. Used by the

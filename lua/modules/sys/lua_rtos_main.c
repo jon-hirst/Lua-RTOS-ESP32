@@ -40,51 +40,138 @@ static lua_State *g_L = NULL;
 /* Set to 1 by the SIGINT handler; cleared by vm_hook when it raises the error */
 static volatile sig_atomic_t g_sigint_received = 0;
 
-/* Wall-clock start of the current script execution (microseconds since boot).
- * Reset before each docall/dofile so the timeout is per-command. */
-static int64_t g_exec_start_us = 0;
+/* Execution timeout — bytecode time only.
+ *
+ * The vm_hook fires every LUA_YIELD_COUNT VM instructions and adds the time
+ * the VM spent in bytecode since the previous fire (or since the last
+ * un-pause) to a per-command accumulator. lua_exec_pause()/lua_exec_resume()
+ * freeze the accumulator while the task is parked in a blocking primitive —
+ * they are called from LuaSuspendVM/LuaResumeVM (see lua_adds.inc), which
+ * every blocking primitive already brackets, so a legitimate tmr.delay(60)
+ * or a long network read no longer counts toward the timeout.
+ *
+ * Reset before each docall/dofile so the timeout is per-command, REPL VM
+ * only (L == g_L): a long-running background thread does not count toward
+ * the REPL's timeout. */
+static int64_t g_exec_elapsed_us = 0;   /* bytecode time of this command */
+static int64_t g_exec_last_us = 0;      /* timer tick at the last un-paused point */
+static int g_exec_pause_depth = 0;      /* LuaSuspendVM nesting, 0 = running */
 
 /* Runtime execution timeout in seconds.  0 = disabled.
  * Initialised from Kconfig; may be changed at runtime via os.timeout(). */
 int g_exec_timeout_s = CONFIG_LUA_RTOS_LUA_EXECUTION_TIMEOUT;
 
-static inline void lua_reset_exec_timer(void) {
-    g_exec_start_us = esp_timer_get_time();
+static void lua_reset_exec_timer (void) {
+    g_exec_elapsed_us = 0;
+    g_exec_last_us = esp_timer_get_time();
+    g_exec_pause_depth = 0;
+}
+
+/* Freeze the accumulator (called from LuaSuspendVM, with VM nesting) */
+static void __attribute__((unused)) lua_exec_pause (void) {
+    if (g_exec_pause_depth == 0) {
+        g_exec_elapsed_us += esp_timer_get_time() - g_exec_last_us;
+    }
+    g_exec_pause_depth++;
+}
+
+/* Unfreeze the accumulator (called from LuaResumeVM, unwinding the nesting) */
+static void __attribute__((unused)) lua_exec_resume (void) {
+    if (g_exec_pause_depth > 0) {
+        g_exec_pause_depth--;
+        if (g_exec_pause_depth == 0) {
+            g_exec_last_us = esp_timer_get_time();
+        }
+    }
 }
 
 /*
  * vm_hook — installed as a Lua count hook (fires every LUA_YIELD_COUNT
  * VM instructions).  It serves three purposes:
  *
- *   1. SIGINT / Ctrl-C: if g_sigint_received is set, raises "interrupted!".
- *   2. TWDT: calls esp_task_wdt_reset() to feed the Task Watchdog Timer
- *      directly, then vTaskDelay(1) to yield for one FreeRTOS tick so that
- *      idle tasks can also run and reset their own TWDT subscriptions.
- *      If the Lua VM is ever stuck in C code (hook stops firing), the TWDT
- *      times out and triggers a system panic for post-mortem diagnosis.
- *   3. Execution timeout: if a script runs longer than
- *      CONFIG_LUA_RTOS_LUA_EXECUTION_TIMEOUT seconds, raises
- *      "execution timeout" so the REPL can recover gracefully.
+ *   1. SIGINT / Ctrl-C: raises "interrupted!" — only when it fires on the
+ *      REPL state (L == g_L), so an inherited hook in a background Lua
+ *      thread cannot consume the signal (SIGINT is not aimed at it).
+ *   2. TWDT: feeds the calling task's subscription while it is subscribed —
+ *      LuaSuspendVM/LuaResumeVM remove and restore the subscription around
+ *      every blocking primitive, so the subscription exists exactly while
+ *      bytecode executes and a hooked task can never be fed (or starve) in C.
+ *   3. Execution timeout: adds the bytecode time since the previous fire to
+ *      the accumulator (frozen while parked in C by LuaSuspendVM) and raises
+ *      "execution timeout" when it exceeds g_exec_timeout_s seconds.
  *
  * Overhead: at LUA_YIELD_COUNT = 50000 instructions the hook fires roughly
- * every 25–100 ms (depending on instruction mix).  vTaskDelay(1) blocks for
- * one tick (1 ms at CONFIG_FREERTOS_HZ = 1000), so the overhead is ~1–4 %.
+ * every 25–100 ms (depending on instruction mix).
  */
 #define LUA_YIELD_COUNT  50000
 
+/* Release the VM lock for one tick every this many hook fires */
+#define LUA_IDLE_RELEASE_EVERY  10
+
+static uint32_t g_hook_fires = 0;
+
 static void vm_hook (lua_State *L, lua_Debug *ar) {
     (void)ar;
-    if (g_sigint_received) {
+    /* 1. SIGINT / Ctrl-C: only the VM the interrupt is aimed at consumes it.
+     *
+     * The hook is inherited by every lua_newthread (lstate.c), so the first
+     * background Lua thread to fire would eat the flag and silently cancel
+     * the REPL's interrupt. The flag is raised for the REPL state and must
+     * survive until a hook of that state fires — even if the REPL task is
+     * parked in a blocking C call at Ctrl-C time. */
+    if (g_sigint_received && (L == g_L)) {
         g_sigint_received = 0;
         luaL_error(L, "interrupted!");
     }
-    esp_task_wdt_reset();  /* feed the Lua task's TWDT subscription */
-    vTaskDelay(1);         /* yield ≥1 tick → idle tasks run → their TWDT fed */
-    if (g_exec_timeout_s > 0) {
-        int64_t elapsed_s = (esp_timer_get_time() - g_exec_start_us) / 1000000LL;
-        if (elapsed_s >= g_exec_timeout_s) {
+
+    /* 2. Execution timeout: bytecode time of the REPL command only. The
+     *    accumulator is frozen while the task is parked in a blocking
+     *    primitive (lua_exec_pause/LuaSuspendVM), so the gap to the
+     *    previous fire cannot count C time; a background Lua thread — its
+     *    hook fires with L != g_L — never counts toward this timeout. */
+    if (L == g_L) {
+        if (g_exec_pause_depth == 0) {
+            int64_t now_us = esp_timer_get_time();
+            g_exec_elapsed_us += now_us - g_exec_last_us;
+            g_exec_last_us = now_us;
+        }
+
+        if ((g_exec_timeout_s > 0) &&
+            ((g_exec_elapsed_us / 1000000LL) >= (int64_t)g_exec_timeout_s)) {
             luaL_error(L, "execution timeout");
         }
+    }
+
+    /* 3. TWDT: feed only while this task actually holds a subscription.
+     *    LuaSuspendVM/LuaResumeVM remove and restore the subscription
+     *    around every blocking primitive, so the subscription — and its
+     *    feed point — exist exactly while bytecode executes; esp_task_wdt_
+     *    reset() fails benignly for tasks that were never subscribed. */
+    if (esp_task_wdt_status(NULL) == ESP_OK) {
+        esp_task_wdt_reset();
+    }
+
+    /* 4. Forced yield, split from the 1-tick delay.
+     *
+     * taskYIELD() at every fire gives an equal-priority task a slot and
+     * blocks nothing. Every LUA_IDLE_RELEASE_EVERY fires, the VM lock is
+     * released for one tick so idle tasks (and their TWDT subscriptions)
+     * and lower-priority tasks run: a release interval an order of
+     * magnitude inside the 5 s TWDT window, at a count-hook boundary — a
+     * GC-consistent point. The old code held the VM lock across a full
+     * vTaskDelay(1) at EVERY fire. */
+    g_hook_fires++;
+    if ((g_hook_fires % LUA_IDLE_RELEASE_EVERY) == 0) {
+#if CONFIG_LUA_RTOS_LUA_USE_LOCKS && !CONFIG_LUA_RTOS_LUA_USE_JIT_BYTECODE_OPTIMIZER
+        int vm_holds = LuaSuspendVM(L);
+        vTaskDelay(1);
+        LuaResumeVM(L, vm_holds);
+#else
+        /* No VM lock in this build: nothing to release, just delay */
+        vTaskDelay(1);
+#endif
+    } else {
+        taskYIELD();
     }
 }
 

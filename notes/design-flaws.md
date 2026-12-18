@@ -287,6 +287,20 @@ firing condition and one set of file-static globals
   one subscribed.
 - The hook calls `vTaskDelay(1)` while holding the VM lock (see flaw 1).
 
+Fixed by PLAN.md F08, split into four mechanisms hanging off the brackets
+every blocking primitive already runs through
+(`LuaSuspendVM`/`LuaResumeVM`, one translation unit): SIGINT is consumed
+only by the REPL VM (`L == g_L`), so inherited hooks in background threads
+cannot eat it; the exec timeout counts bytecode time into an accumulator
+fed at every hook fire and frozen while parked in C, REPL-VM only; the
+TWDT subscription is parked (deleted/subscribed) by
+`LuaSuspendVM`/`LuaResumeVM` with per-task nesting, so it exists exactly
+while bytecode executes — a healthy blocking path can no longer trip the
+watchdog and a bytecode spin still can; the forced yield is `taskYIELD()`
+per fire with the VM lock released for one tick only every 10th fire (at a
+GC-consistent boundary), ending the every-fire `vTaskDelay(1)` while
+holding the VM lock.
+
 ## 9. The HTTP server substitutes truncation for protocol handling
 
 Fixed 1 024-byte buffer (`HTTP_BUFF_SIZE`), byte-at-a-time
