@@ -88,13 +88,31 @@ int pthread_setspecific(pthread_key_t k, const void *value) {
     }
 
     if (value) {
+        thread = pthread_self();
+
+        // (Lua-RTOS) See the pthread-TSD note in notes/design-flaws.md: a
+        // second set for the same (key, thread) used to append a duplicate
+        // entry, leaving getspecific returning the stale first value and
+        // both entries leaking. Replace the existing entry instead.
+        index = lstfirst(&key->specific);
+        while (index >= 0) {
+            lstget(&key->specific, index, (void **)&specific);
+
+            if (specific->thread == thread) {
+                specific->value = value;
+                return 0;
+            }
+
+            index = lstnext(&key->specific, index);
+        }
+
         // Allocate space for specific
         specific = (struct pthread_key_specific *)malloc(sizeof(struct pthread_key_specific));
         if (!specific) {
             return ENOMEM;
         }
 
-        specific->thread = pthread_self();
+        specific->thread = thread;
         specific->value = value;
 
         lstadd(&key->specific, (void **)specific, &index);
@@ -106,7 +124,10 @@ int pthread_setspecific(pthread_key_t k, const void *value) {
             lstget(&key->specific, index, (void **)&specific);
 
             if (specific->thread == thread) {
-            	lstremove(&key->specific, k, 1);
+            	// (Lua-RTOS) the old code removed from this list by the KEY
+            	// id k — the wrong list position (and the wrong item);
+            	// remove the ENTRY index actually walked
+            	lstremove(&key->specific, index, 1);
             	break;
             }
 
@@ -147,6 +168,49 @@ void *pthread_getspecific(pthread_key_t k) {
     return NULL;
 }
 
+/*
+ * (Lua-RTOS) See the pthread-TSD note in notes/design-flaws.md: run the
+ * destructors for every key's value of the CURRENT thread and remove the
+ * entries. The old design never invoked destructors, so TSD values leaked
+ * at thread exit. Called from the thread exit path, under thread_mtx.
+ */
+void _pthread_run_key_destructors() {
+    struct pthread_key *key;
+    struct pthread_key_specific *specific;
+    int kindex;
+    int index;
+
+    kindex = lstfirst(&key_list);
+    while (kindex >= 0) {
+        if (lstget(&key_list, kindex, (void **)&key) == 0) {
+            index = lstfirst(&key->specific);
+            while (index >= 0) {
+                if (lstget(&key->specific, index, (void **)&specific) == 0) {
+                    if (specific->thread == pthread_self()) {
+                        if (key->destructor && specific->value) {
+                            // Out of the list's own lock: the destructor may
+                            // do anything, only the value is ours
+                            lstremove(&key->specific, index, 0);
+                            key->destructor((void *)specific->value);
+                            free(specific);
+
+                            // Restart this key's walk: the list shifted
+                            index = lstfirst(&key->specific);
+                            continue;
+                        }
+
+                        lstremove(&key->specific, index, 1);
+                    }
+                }
+
+                index = lstnext(&key->specific, index);
+            }
+        }
+
+        kindex = lstnext(&key_list, kindex);
+    }
+}
+
 int pthread_key_delete(pthread_key_t k) {
     struct pthread_key *key;
     int res;
@@ -156,7 +220,11 @@ int pthread_key_delete(pthread_key_t k) {
     if (res) {
         return res;
     }
-    
+
+    // Free the key's per-thread entries before the key itself: the old
+    // code discarded the key with its specific list alive inside
+    lstdestroy(&key->specific, 1);
+
     lstremove(&key_list, k, 1);
 
     return 0;

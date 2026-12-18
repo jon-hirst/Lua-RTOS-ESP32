@@ -26,6 +26,7 @@
 #include <signal.h>
 #include <sys/status.h>
 #include <sys/debug.h>
+#include <syslog.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_timer.h"

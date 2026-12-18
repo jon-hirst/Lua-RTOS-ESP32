@@ -707,6 +707,42 @@ and the never-freed buffers.
   unjoinable, registry refs keep the dead state alive, and VM restart leaves
   dangling `thread->L` pointers (see flaw 24).
 
+**Fixed (F18, PLAN.md):** the rule, stated once: a thread id is a durable
+value from a never-reused counter, never a heap pointer; a dead task's
+resources are recovered by whoever kills it (cleanup handlers run before
+the struct dies, a VM lock's dead owner's holds are released); handlers run
+outside `thread_mtx`; destruction is uniform — destroy refuses what is in
+use, treats the uninitialized sentinel as success; TSD entries are replaced
+not duplicated, removed by their own index, and reclaimed at thread death.
+
+- Durable identity: `struct pthread` carries an id from a global counter;
+  all 18 list-lookup sites use `_pthread_get_by_id` (active then inactive);
+  the TCB stores the id. An old id can no longer hit a recycled address's
+  newer thread.
+- `pthread_cancel` = immediate stop with cleanup (not cancellation-point
+  semantics); `_pthread_stop` deletes the victim, recovers the VM lock
+  through the weak/strong `_pthread_vm_recovery_hook` seam (implemented in
+  `lua_adds.inc`: release `LuaLockOwnedByTask` holds one by one until the
+  dead task holds none), runs the victim's handlers outside `thread_mtx`,
+  and frees the struct (the old code leaked it and left the VM frozen).
+- Cleanup machinery: handlers copied out under `thread_mtx`, run after the
+  unlock; the exit path drains the whole list; `cleanup_push` OOM is loud.
+- `pthread_mutex_destroy`: sentinel = success (was: crash dereferencing
+  0xFFFFFFFF), locked = EBUSY (was: freed under a holder), normal path
+  deletes and resets. `thread.createmutex()` gained `destroy` and `__gc`.
+- TSD: `setspecific` replaces the same (key, thread) entry (was: appended
+  duplicates and `getspecific` returned the stale first value); `unset`
+  removes by the walked entry index (was: by the KEY id, wrong list and
+  item); `pthread_key_delete` frees the specifics; `_pthread_run_key_
+  destructors` at thread exit invokes destructors and reclaims values for
+  the first time.
+
+Residuals, documented: the dead victim's Lua thread state is still not reaped
+(detached threads unjoinable, registry refs outliving the task — Flaw 24
+work); SUSPEND of a VM-lock owner is refused at the Lua layer (it cannot be
+safely recovered — a suspended owner will release its own holds when
+resumed), and the POSIX-cancellation-point model is not provided.
+
 ## 19. Driver families are copy-paste, and the copies have already hurt each other
 
 Three hand-maintained display drivers (st7735 527 lines, st7789 360, ili9341

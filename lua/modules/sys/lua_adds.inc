@@ -239,6 +239,24 @@ void LuaUnlockNoState(void) {
     xSemaphoreGiveRecursive(vm_mutex);
 }
 
+/* (Lua-RTOS) Strong version of the pthread layer's weak
+ * _pthread_vm_recovery_hook: a task that died while owning the VM lock
+ * would freeze the whole machine, so a stop/cancel releases the dead
+ * owner's holds until the mutex is no longer held by it. See the
+ * pthread-identity note in notes/design-flaws.md. */
+void _pthread_vm_recovery_hook(TaskHandle_t task) {
+    int released = 0;
+
+    while (LuaLockOwnedByTask(task)) {
+        LuaUnlockNoState();
+        released++;
+    }
+
+    if (released > 0) {
+        syslog(LOG_WARNING, "pthread: recovered %d VM-lock hold(s) from a dead task", released);
+    }
+}
+
 /*
  * Timed raw take of the VM mutex for non-Lua contexts (the
  * malloc-failure GC hook): recursive-safe when the calling task is already

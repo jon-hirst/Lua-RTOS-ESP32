@@ -59,6 +59,7 @@
 
 #include <sys/mutex.h>
 #include <sys/queue.h>
+#include <sys/syslog.h>
 
 // A mutex to sync with critical parts
 static struct mtx thread_mtx;
@@ -85,6 +86,41 @@ struct pthreadTaskArg {
 };
 
 void pthreadTask(void *task_arguments);
+
+// (Lua-RTOS) See the pthread-identity note in notes/design-flaws.md:
+// thread ids are values from this never-reused counter, not heap pointers,
+// so an old id can never alias a newer thread that recycled the address.
+static uint32_t _pthread_next_id = 0;
+
+// Resolve a thread id (the value handed out at creation, stored in TCB TLS
+// and handed to Lua) to its struct. Every caller holds thread_mtx, and
+// these lists are only mutated under it too, so walking the chains
+// directly is safe.
+int _pthread_get_by_id(pthread_t id, struct pthread **thread) {
+    struct lstindex *node;
+
+    node = active_threads.index;
+    while (node) {
+        struct pthread *item = (struct pthread *) node->item;
+        if ((item != NULL) && (item->id == id)) {
+            *thread = item;
+            return 0;
+        }
+        node = node->next;
+    }
+
+    node = inactive_threads.index;
+    while (node) {
+        struct pthread *item = (struct pthread *) node->item;
+        if ((item != NULL) && (item->id == id)) {
+            *thread = item;
+            return 0;
+        }
+        node = node->next;
+    }
+
+    return EINVAL;
+}
 
 void _pthread_lock() {
     mtx_lock(&thread_mtx);
@@ -145,10 +181,12 @@ int _pthread_create(pthread_t *thread, const pthread_attr_t *attr,
 
     // Initialize signal handlers
     pthread_t self;
+    struct pthread *self_thread = NULL;
 
-    if ((self = pthread_self())) {
+    if (((self = pthread_self())) &&
+        (_pthread_get_by_id(self, &self_thread) == 0)) {
         // Copy signal handlers from current thread
-        bcopy(((struct pthread *) self)->signals, threadd->signals,
+        bcopy(self_thread->signals, threadd->signals,
                 sizeof(sig_t) * PTHREAD_NSIG);
     } else {
         // Set default signal handlers
@@ -162,6 +200,12 @@ int _pthread_create(pthread_t *thread, const pthread_attr_t *attr,
     // Init clean list
     lstinit(&threadd->clean_list, 1, LIST_DEFAULT);
 
+    // Assign the durable id (see the pthread-identity note in
+    // notes/design-flaws.md): a never-reused counter value, so a freed
+    // thread struct whose address is recycled by a later allocation can
+    // never make an old id resolve to the newer thread
+    threadd->id = ++_pthread_next_id;
+
     // Add thread to the thread list
     res = lstadd(&active_threads, (void *) threadd, NULL);
     if (res) {
@@ -169,7 +213,7 @@ int _pthread_create(pthread_t *thread, const pthread_attr_t *attr,
         return EAGAIN;
     }
 
-    *thread = (pthread_t) threadd;
+    *thread = threadd->id;
 
     // Create and populate the arguments for the thread task
     struct pthreadTaskArg *taskArgs;
@@ -240,13 +284,10 @@ int _pthread_join(pthread_t id, void **value_ptr) {
     // Get thread
     struct pthread *thread;
 
-    if (lstget(&active_threads, id, (void **) &thread) != 0) {
-        // Thread not found in active threads, may be is inactive
-        if (lstget(&inactive_threads, id, (void **) &thread) != 0) {
-            // Thread not found
-            _pthread_unlock();
-            return ESRCH;
-        }
+    if (_pthread_get_by_id(id, &thread) != 0) {
+        // Thread not found
+        _pthread_unlock();
+        return ESRCH;
     }
 
     // Check that thread is joinable
@@ -298,13 +339,10 @@ int _pthread_detach(pthread_t id) {
     // Get thread
     struct pthread *thread;
 
-    if (lstget(&active_threads, id, (void **) &thread) != 0) {
-        // Thread not found in active threads, may be is inactive
-        if (lstget(&inactive_threads, id, (void **) &thread) != 0) {
-            // Thread not found
-            _pthread_unlock();
-            return ESRCH;
-        }
+    if (_pthread_get_by_id(id, &thread) != 0) {
+        // Thread not found
+        _pthread_unlock();
+        return ESRCH;
     }
 
     if (thread->attr.detachstate == PTHREAD_CREATE_DETACHED) {
@@ -328,10 +366,15 @@ void _pthread_cleanup_push(struct _pthread_cleanup_context *, void (*routine)(vo
     _pthread_lock();
 
     // Get current thread
-    if (lstget(&active_threads, pthread_self(), (void **) &thread) == 0) {
+    if (_pthread_get_by_id(pthread_self(), &thread) == 0) {
         // Create the clean structure
         clean = (struct pthread_clean *) malloc(sizeof(struct pthread_clean));
         if (!clean) {
+            /* (Lua-RTOS) this API cannot signal failure; the old code
+               swallowed the OOM and the handler (and with it, the
+               resources its pop path releases) simply never registered.
+               Make it visible. */
+            syslog(LOG_ERR, "pthread: out of memory registering a cleanup handler");
             _pthread_unlock();
             return;
         }
@@ -348,56 +391,76 @@ void _pthread_cleanup_push(struct _pthread_cleanup_context *, void (*routine)(vo
 
 void _pthread_cleanup_pop(struct _pthread_cleanup_context *, int execute) {
     struct pthread *thread;
-    struct pthread_clean *clean;
+    void (*routine)(void *) = NULL;
+    void *args = NULL;
+
+    /* (Lua-RTOS) The handler runs OUTSIDE thread_mtx: a handler that
+       touches thread machinery (push/pop/signal/...) used to self-deadlock
+       on the non-recursive thread_mtx. Copy the handler out under the lock
+       (the list frees the entry itself), run it after the unlock. */
 
     _pthread_lock();
 
     // Get current thread
-    if (lstget(&active_threads, pthread_self(), (void **) &thread) == 0) {
+    if (_pthread_get_by_id(pthread_self(), &thread) == 0) {
         // Get last element in clean list, so we must pop handlers in reverse order
         int index;
 
         if ((index = lstlast(&thread->clean_list)) >= 0) {
-            if (lstget(&thread->clean_list, index, (void **) &clean) == 0) {
-                // Execute handler
-                if (clean->clean && execute) {
-                    clean->clean(clean->args);
-                }
+            struct pthread_clean *clean = NULL;
 
-                // Remove handler from list
+            if (lstget(&thread->clean_list, index, (void **) &clean) == 0) {
+                routine = clean->clean;
+                args = clean->args;
+
+                // Remove handler from list (its memory is freed by the list)
                 lstremove(&thread->clean_list, index, 1);
             }
         }
     }
 
     _pthread_unlock();
+
+    // Execute handler
+    if (routine && execute) {
+        routine(args);
+    }
 }
 
 void _pthread_cleanup() {
     struct pthread *thread;
-    struct pthread_clean *clean;
+    struct pthread_clean *clean = NULL;
 
-    _pthread_lock();
+    /* (Lua-RTOS) Same rule as _pthread_cleanup_pop: handlers run outside
+       thread_mtx, in reverse order, and the whole list drains. */
 
-    // Get current thread
-    if (lstget(&active_threads, pthread_self(), (void **) &thread) == 0) {
-        // Get all elements in clean list, in reverse order
-        int index;
+    for (;;) {
+        clean = NULL;
 
-        while ((index = lstlast(&thread->clean_list)) >= 0) {
-            if (lstget(&thread->clean_list, index, (void **) &clean) == 0) {
-                // Execute handler
-                if (clean->clean) {
-                    clean->clean(clean->args);
+        _pthread_lock();
+
+        // Get current thread
+        if (_pthread_get_by_id(pthread_self(), &thread) == 0) {
+            // Take the last handler out (the list frees the entry)
+            int index;
+
+            if ((index = lstlast(&thread->clean_list)) >= 0) {
+                if (lstget(&thread->clean_list, index, (void **) &clean) == 0) {
+                    lstremove(&thread->clean_list, index, 1);
                 }
-
-                // Remove handler from list
-                lstremove(&thread->clean_list, index, 1);
             }
         }
-    }
 
-    _pthread_unlock();
+        _pthread_unlock();
+
+        if (clean == NULL) {
+            break;
+        }
+
+        if (clean->clean) {
+            clean->clean(clean->args);
+        }
+    }
 }
 
 int _pthread_free(pthread_t id, int destroy) {
@@ -422,7 +485,7 @@ sig_t _pthread_signal(int s, sig_t h) {
         return NULL;
     }
 
-    if (lstget(&active_threads, pthread_self(), (void **) &thread) == 0) {
+    if (_pthread_get_by_id(pthread_self(), &thread) == 0) {
         // Add handler
         prev_h = thread->signals[s];
         thread->signals[s] = h;
@@ -441,7 +504,7 @@ void _pthread_exec_signal(int dst, int s) {
     // Get destination thread
     struct pthread *thread;
 
-    if (lstget(&active_threads, dst, (void **) &thread) == 0) {
+    if (_pthread_get_by_id((pthread_t) dst, &thread) == 0) {
         // If destination thread has a handler for the signal, execute it
         if ((thread->signals[s] != SIG_DFL)
                 && (thread->signals[s] != SIG_IGN)) {
@@ -462,7 +525,7 @@ int _pthread_has_signal(int dst, int s) {
     // Get destination thread
     struct pthread *thread;
 
-    if (lstget(&active_threads, dst, (void **) &thread) == 0) {
+    if (_pthread_get_by_id((pthread_t) dst, &thread) == 0) {
         return ((thread->signals[s] != SIG_DFL)
                 && (thread->signals[s] != SIG_IGN));
     }
@@ -475,7 +538,7 @@ int _pthread_sleep(uint32_t msecs) {
     int res;
 
     // Get the current thread
-    res = lstget(&active_threads, pthread_self(), (void **) &thread);
+    res = _pthread_get_by_id(pthread_self(), &thread);
     if (res) {
         // Its not a thread, simply delay task
         vTaskDelay(msecs / portTICK_PERIOD_MS);
@@ -498,18 +561,81 @@ int _pthread_sleep(uint32_t msecs) {
     }
 }
 
+/*
+ * (Lua-RTOS) Owner-death recovery seam: the pthread layer must not depend
+ * on the VM, but a victim that died holding the VM lock would freeze the
+ * whole machine. The RTOS side (lua_adds.inc) installs the strong hook;
+ * this weak default does nothing.
+ */
+__attribute__((weak)) void _pthread_vm_recovery_hook(TaskHandle_t task) {
+    (void) task;
+}
+
+/*
+ * Run the victim's cleanup handlers, outside thread_mtx (see the
+ * pthread-identity note in notes/design-flaws.md): the list is cut out of
+ * the thread under the lock, the handlers run unlocked in reverse order,
+ * and the list is destroyed.
+ */
+static void _pthread_run_cleanup_list(struct pthread *thread) {
+    struct list dying;
+    int index;
+
+    _pthread_lock();
+
+    // Cut the registered handlers out from under the dying thread
+    dying = thread->clean_list;
+    lstinit(&thread->clean_list, 1, LIST_DEFAULT);
+
+    _pthread_unlock();
+
+    // Run them (reverse order, like _pthread_cleanup does)
+    while ((index = lstlast(&dying)) >= 0) {
+        struct pthread_clean *clean = NULL;
+        if (lstget(&dying, index, (void **) &clean) == 0) {
+            if (clean->clean) {
+                clean->clean(clean->args);
+            }
+        }
+    }
+
+    lstdestroy(&dying, 1);
+}
+
 int _pthread_stop(pthread_t id) {
     struct pthread *thread;
     int res;
+    TaskHandle_t victim;
+
+    _pthread_lock();
 
     // Get thread
-    res = lstget(&active_threads, id, (void **) &thread);
+    res = _pthread_get_by_id(id, &thread);
     if (res) {
+        _pthread_unlock();
         return res;
     }
 
-    // Stop
-    vTaskDelete(thread->task);
+    victim = thread->task;
+
+    _pthread_unlock();
+
+    // Stop: once the victim is dead, its clean list can change no more and
+    // nobody else can race the handler run
+    vTaskDelete(victim);
+
+    // Owner-death recovery (weak default = no-op; the RTOS side recovers
+    // the VM lock's dead owner's holds if any)
+    _pthread_vm_recovery_hook(victim);
+
+    // Run the victim's handlers from this (the killer's) task, outside
+    // thread_mtx: an immediate stop cannot run them in the victim's
+    // context (they would race the still-running victim), so they run
+    // after death, before the struct is freed
+    _pthread_run_cleanup_list(thread);
+
+    // The thread is gone
+    _pthread_free((pthread_t) thread, 1);
 
     return 0;
 }
@@ -519,7 +645,7 @@ int _pthread_core(pthread_t id) {
     int res;
 
     // Get thread
-    res = lstget(&active_threads, id, (void **) &thread);
+    res = _pthread_get_by_id(id, &thread);
     if (res) {
         return res;
     }
@@ -532,7 +658,7 @@ int _pthread_stack(pthread_t id) {
     int res;
 
     // Get thread
-    res = lstget(&active_threads, id, (void **) &thread);
+    res = _pthread_get_by_id(id, &thread);
     if (res) {
         return res;
     }
@@ -545,7 +671,7 @@ int _pthread_stack_free(pthread_t id) {
     int res;
 
     // Get thread
-    res = lstget(&active_threads, id, (void **) &thread);
+    res = _pthread_get_by_id(id, &thread);
     if (res) {
         return res;
     }
@@ -558,7 +684,7 @@ int _pthread_suspend(pthread_t id) {
     int res;
 
     // Get thread
-    res = lstget(&active_threads, id, (void **) &thread);
+    res = _pthread_get_by_id(id, &thread);
     if (res) {
         return res;
     }
@@ -580,7 +706,7 @@ int _pthread_resume(pthread_t id) {
     int res;
 
     // Get thread
-    res = lstget(&active_threads, id, (void **) &thread);
+    res = _pthread_get_by_id(id, &thread);
     if (res) {
         return res;
     }
@@ -597,7 +723,7 @@ struct pthread *_pthread_get(pthread_t id) {
     int res;
 
     // Get the thread
-    res = lstget(&active_threads, id, (void **) &thread);
+    res = _pthread_get_by_id(id, &thread);
     if (res) {
         return NULL;
     }
@@ -635,7 +761,7 @@ void pthreadTask(void *taskArgs) {
             pthreadLocaleStoragePointerCallback);
 
     // Set thread id
-    uxSetThreadId((UBaseType_t) args->thread);
+    uxSetThreadId((UBaseType_t) args->thread->id);
 
     // Call additional thread init function
     if (args->thread->attr.init_func) {
@@ -683,12 +809,24 @@ void pthreadTask(void *taskArgs) {
 
     _pthread_unlock();
 
+    // (Lua-RTOS) TSD destructors run before the thread task dies, outside
+    // thread_mtx: they may call back into the TSD/locking machinery (see
+    // the pthread-TSD note in notes/design-flaws.md)
+    _pthread_run_key_destructors();
+
     // End related task
     vTaskDelete(NULL);
 }
 
+/*
+ * (Lua-RTOS) Cancellation policy, documented: pthread_cancel is an
+ * immediate stop, not POSIX cancellation-point semantics — the victim's
+ * cleanup handlers run before the task dies, the VM lock's dead owner's
+ * holds are recovered, and the thread is reaped. See the
+ * pthread-identity note in notes/design-flaws.md.
+ */
 int pthread_cancel(pthread_t thread) {
-    return 0;
+    return _pthread_stop(thread);
 }
 
 esp_err_t esp_pthread_init(void) {
@@ -707,7 +845,7 @@ int pthread_setname_np(pthread_t id, const char *name) {
     }
 
     // Get the thread
-    res = lstget(&active_threads, id, (void **) &thread);
+    res = _pthread_get_by_id(id, &thread);
     if (res) {
         return EINVAL;
     }
@@ -726,7 +864,7 @@ int pthread_getname_np(pthread_t id, char *name, size_t len) {
     int res;
 
     // Get the thread
-    res = lstget(&active_threads, id, (void **) &thread);
+    res = _pthread_get_by_id(id, &thread);
     if (res) {
         return EINVAL;
     }

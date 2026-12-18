@@ -194,7 +194,39 @@ int pthread_mutex_destroy(pthread_mutex_t *mut) {
         return EINVAL;
     }
 
+    /* (Lua-RTOS) The uniform destroy convention (see the
+       pthread-destroy-convention note in notes/design-flaws.md):
+       - the INITIALIZER sentinel means "never initialized": nothing to
+         destroy, which is success (the old code dereferenced the sentinel
+         value as a struct pointer and crashed);
+       - a locked mutex is refused (EBUSY): destruction cannot happen
+         under a holder's feet. */
+    if ((intptr_t) *mut == PTHREAD_MUTEX_INITIALIZER) {
+        return 0;
+    }
+
     struct pthread_mutex *mutex = ( struct pthread_mutex *)(*mut);
+    if (!mutex) {
+        return EINVAL;
+    }
+
+    // Refuse a locked mutex
+    if (mutex->type == PTHREAD_MUTEX_RECURSIVE) {
+        if (xSemaphoreTakeRecursive(mutex->sem, 0) != pdTRUE) {
+            return EBUSY;
+        }
+    } else {
+        if (xSemaphoreTake(mutex->sem, 0) != pdTRUE) {
+            return EBUSY;
+        }
+    }
+
+    // We hold the mutex: release it before deleting
+    if (mutex->type == PTHREAD_MUTEX_RECURSIVE) {
+        xSemaphoreGiveRecursive(mutex->sem);
+    } else {
+        xSemaphoreGive(mutex->sem);
+    }
 
     vSemaphoreDelete(mutex->sem);
     free(mutex);

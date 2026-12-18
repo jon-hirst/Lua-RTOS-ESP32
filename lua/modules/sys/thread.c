@@ -57,6 +57,7 @@
 #include "error.h"
 #include "blocks.h"
 #include "luaconf_custom.h"  /* LuaSuspendVM/LuaResumeVM */
+#include <syslog.h>
 
 #include <unistd.h>
 #include <stdlib.h>
@@ -893,12 +894,46 @@ static const LUA_REG_TYPE thread[] = {
 	{ LNILKEY, LNILVAL }
 };
 
+static int lthread_destroy_mutex(lua_State* L) {
+	mutex_userdata *mtx = NULL;
+
+	mtx = (mutex_userdata *)luaL_checkudata(L, 1, "thread.mutex");
+	luaL_argcheck(L, mtx, 1, "mutex expected");
+
+	int res = pthread_mutex_destroy(&mtx->mtx);
+	if (res == EBUSY) {
+		return luaL_exception(L, EINVAL);  // locked mutexes cannot be destroyed
+	}
+
+	return 0;
+}
+
+// (Lua-RTOS) See the pthread-destroy-convention note in
+// notes/design-flaws.md: every thread.createmutex() object gets a __gc, so
+// a mutex a script abandons is destroyed instead of leaked. A still-locked
+// mutex is refused by pthread_mutex_destroy (EBUSY): it is logged and
+// left alive rather than destroyed under a holder's feet.
+static int lthread_mutex_gc(lua_State *L) {
+	mutex_userdata *mtx = (mutex_userdata *)luaL_checkudata(L, 1, "thread.mutex");
+
+	int res = pthread_mutex_destroy(&mtx->mtx);
+	if (res == EBUSY) {
+		syslog(LOG_WARNING, "thread: abandoning a locked mutex, it is left alive");
+	} else if (res != 0) {
+		syslog(LOG_ERR, "thread: destroying a mutex failed (%d)", res);
+	}
+
+	return 0;
+}
+
 static const LUA_REG_TYPE mutex_map[] = {
 	{ LSTRKEY( "lock"        ),   LFUNCVAL( lthread_lock    ) },
 	{ LSTRKEY( "unlock"      ),   LFUNCVAL( lthread_unlock  ) },
 	{ LSTRKEY( "trylock"     ),   LFUNCVAL( lthread_trylock ) },
+	{ LSTRKEY( "destroy"     ),   LFUNCVAL( lthread_destroy_mutex ) },
     { LSTRKEY( "__metatable" ),	  LROVAL  ( mutex_map       ) },
 	{ LSTRKEY( "__index"     ),   LROVAL  ( mutex_map       ) },
+	{ LSTRKEY( "__gc"        ),   LFUNCVAL( lthread_mutex_gc ) },
 	{ LNILKEY, LNILVAL }
 };
 

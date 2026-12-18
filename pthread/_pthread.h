@@ -140,6 +140,11 @@ struct pthread_clean {
 };
 
 struct pthread {
+    pthread_t id;  // (Lua-RTOS, see the pthread-identity note in
+                   // notes/design-flaws.md): a global never-reused
+                   // counter value, unlike the old raw heap-pointer id,
+                   // which a freed-and-recycled address aliased to a newer
+                   // thread
     struct list clean_list;
     sig_t signals[PTHREAD_NSIG];
     TaskHandle_t task;
@@ -162,6 +167,8 @@ void  _pthread_init();
 int   _pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start_routine)(void *), void *args);
 int   _pthread_join(pthread_t id, void **value_ptr);
 int   _pthread_free(pthread_t id, int destroy);
+int   _pthread_get_by_id(pthread_t id, struct pthread **thread);
+void  _pthread_run_key_destructors();
 sig_t _pthread_signal(int s, sig_t h);
 void  _pthread_exec_signal(int dst, int s);
 void  _pthread_process_signal();

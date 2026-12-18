@@ -5135,11 +5135,115 @@ unbalanced begin/end (loud syslog lines). display:lock() now returns one
 value (the ignorable token).
 
 
-TODO: Design flaw F18 — pthread emulation: destroy convention, cancellation, generation-counted thread ids
+DONE: Design flaw F18 — pthread emulation: destroy convention, cancellation, generation-counted thread ids
 pthread_cancel is a stub and stop is raw vTaskDelete (VM freeze if the victim
 holds the lock); Lua thread ids are raw recycled heap pointers (stop/suspend the
 wrong, newer thread); cleanup handlers run under thread_mtx; no uniform destroy
 for mutex/cond; TSD broken by design (Flaw 18).
+
+The rule, stated once in notes/design-flaws.md Flaw 18: a thread id is a
+durable value from a never-reused counter, never a heap pointer; a dead
+task's resources are recovered by whoever kills it (cleanup handlers run
+before the struct dies, a VM lock's dead owner's holds are released);
+handlers run outside thread_mtx; destruction is uniform — destroy refuses
+what is in use, treats the uninitialized sentinel as success; TSD entries
+are replaced not duplicated, removed by their own index, and reclaimed at
+thread death.
+
+Carried out across six steps: durable ids through _pthread_get_by_id with
+the TCB storing the id (step 1); stop/cancel with the weak/strong
+_vm_recovery_hook seam and run-after-death cleanup handlers (step 2);
+cleanup machinery run outside thread_mtx, with the exit path draining the
+list and push OOM loud (step 3); the uniform mutex destroy convention
+(sentinel = success, locked = EBUSY) plus Lua mutex destroy/__gc (step 4);
+TSD corrected — replace-not-duplicate, unset by entry index, key deletion
+frees specifics, and destructors invoked at thread exit for the first time
+(step 5); the user's idf.py build passed and the header closed (step 6).
+No flaw-number tags in the touched source comments.
+
+Note (checked against the current code, 2026-12-18): key.c holds two more
+live bugs than the audit lists — pthread_setspecific appends a duplicate
+entry on a second set for the same (key, thread) pair (getspecific then
+returns the stale first value), and the unset branch removes from
+key->specific by the KEY id instead of the entry index (wrong list, wrong
+position, wrong item). The destructor is never invoked anywhere, so TSD
+values also leak at thread exit.
+
+DONE: F18 step 1 — durable thread identity (pthread/_pthread.{c,h}, pthread/self.c)
+Carried out. struct pthread gains `pthread_t id` from a global never-reused
+counter (starts at 1, pthread_self() keeps returning 0 only for tasks
+outside the pthread world); _pthread_create assigns it and returns it as
+the pthread_t; the task's TCB TLS stores the id (pthreadTask's
+uxSetThreadId(args->thread->id)), so pthread_self() — used by the signal
+machinery and exposed to Lua via thread.self() — is durable. All 18
+list-lookup sites (join, detach, cleanup push/pop/exit, signals, stop/
+suspend/resume/core/stack/stack_free) switch to the new _pthread_get_by_id
+(id walk, active then inactive, under thread_mtx): a recycled heap address
+can never alias a newer thread.
+
+DONE: F18 step 2 — stop/cancel with owner-death recovery (pthread/_pthread.c, lua/modules/sys/lua_adds.inc)
+Carried out. New weak seam `_pthread_vm_recovery_hook` (default no-op,
+keeps the pthread component independent of the VM) and its strong RTOS
+version in lua_adds.inc: while LuaLockOwnedByTask(victim) holds, it
+releases one recursive hold per iteration (LuaUnlockNoState) until the
+mutex is no longer held by the dead task, then syslogs the recovered count.
+_pthread_stop now: resolves the id under thread_mtx, vTaskDelete(victim),
+runs the recovery hook, runs the victim's cleanup handlers (cut from the
+struct and run outside thread_mtx, after the victim is truly dead so
+nobody races the list), then frees the struct (the old stop leaked the
+struct and left the VM frozen under a dead owner). pthread_cancel becomes
+stop-with-cleanup, documented as an immediate stop, not POSIX
+cancellation-points semantics.
+
+DONE: F18 step 3 — thread_mtx discipline in the cleanup machinery (pthread/_pthread.c)
+Carried out. _pthread_cleanup_pop copies the handler (routine + args) out
+under thread_mtx (the list frees the entry itself), and runs it after the
+unlock; _pthread_cleanup (thread exit) drains the whole list the same way,
+one handler per take-run cycle, reverse order; a handler that touches
+thread machinery no longer self-deadlocks on the non-recursive thread_mtx
+(and an intermediate edit that would have double-freed the popped entry or
+run it use-after-free was caught in review). cleanup_push's OOM syslog-logs
+loudly — the API cannot signal failure, so the silently-lost handler is
+now visible.
+
+DONE: F18 step 4 — one destroy convention for mutexes (pthread/mutex.c, lua/modules/sys/thread.c)
+Carried out. pthread_mutex_destroy: the INITIALIZER sentinel is success (a
+never-initialized mutex has nothing to destroy — the old code dereferenced
+the 0xFFFFFFFF sentinel as a struct pointer and crashed); a locked mutex is
+refused with EBUSY (taken non-blocking, released after the probe, then
+deleted); deletion frees the struct and resets the handle to the sentinel.
+Lua thread.mutex gains destroy (raises on a locked mutex) and __gc: an
+abandoned mutex object is destroyed at collection, an abandoned still-
+locked one logs "left alive" and is skipped, never freed under a holder.
+thread.c gains #include <syslog.h>.
+
+DONE: F18 step 5 — TSD corrected (pthread/key.c, pthread/_pthread.c)
+Carried out. pthread_setspecific replaces the existing entry for the same
+(key, thread) pair (the old append-a-duplicate made getspecific return the
+stale first value and leaked both entries); the unset branch removes by the
+entry index it walks (the old code removed by the KEY id from the entry
+list — wrong list, wrong position, wrong item); pthread_key_delete frees
+the key's per-thread entries before the key (they used to be discarded
+alive inside the freed key). New _pthread_run_key_destructors (runs every
+key's destructor for the current thread's remaining values, removes the
+entries, frees the specific structs) is called from the thread-exit path
+outside thread_mtx, so TSD values are reclaimed and destructors invoked at
+thread death for the first time.
+
+DONE: F18 step 6 — compile check and close out
+The user ran idf.py build — passed. F18 header closed. Compile-verified
+only; hardware-exercisable checks: a saved id from a stopped Lua thread used
+against stop/suspend/join of a later thread that recycled the same heap
+address (fails with ESRCH/ESRCH-style errors instead of hitting the wrong
+thread), thread.stop of a thread that owns the VM lock mid-Lua (the
+recovery hook releases its holds and syslogs the count; the VM stays
+usable), a thread with a registered cleanup handler cancelled (handlers run
+once, after death), a handler that itself pushes a cleanup handler (no
+self-deadlock), thread.createmutex() abandoned by a script (reaped at GC;
+an abandoned locked mutex logs "left alive"), pthread_setspecific called
+twice for the same key (getspecific returns the new value), and a TSD
+destructor running at thread exit.
+
 
 TODO: Design flaw F19 — shared implementation layer for copy-paste driver families
 Three display drivers with byte-identical addr_window; ili9341 aliases st7735
