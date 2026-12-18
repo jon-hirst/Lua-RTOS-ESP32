@@ -298,6 +298,7 @@ typedef struct {
 
 const sensor_t *get_sensor(const char *id);
 const sensor_data_t *sensor_get_property(const sensor_t *sensor, const char *property);
+int sensor_property_index(const sensor_t *sensor, const char *property);
 driver_error_t *sensor_setup(const sensor_t *sensor, sensor_setup_t *setup, sensor_instance_t **unit);
 driver_error_t *sensor_unsetup(sensor_instance_t *unit);
 driver_error_t *sensor_acquire(sensor_instance_t *unit);
@@ -327,6 +328,7 @@ void sensor_unlock(sensor_instance_t *unit);
 #define SENSOR_ERR_CALLBACKS_NOT_ALLOWED    (DRIVER_EXCEPTION_BASE(SENSOR_DRIVER_ID)  | 12)
 #define SENSOR_ERR_INVALID_VALUE            (DRIVER_EXCEPTION_BASE(SENSOR_DRIVER_ID)  | 13)
 #define SENSOR_ERR_DETACHED                 (DRIVER_EXCEPTION_BASE(SENSOR_DRIVER_ID)  | 14)
+#define SENSOR_ERR_INVALID_PROPERTY_INDEX   (DRIVER_EXCEPTION_BASE(SENSOR_DRIVER_ID)  | 15)
 #endif
 
 #endif /* _SENSORS_H_ */

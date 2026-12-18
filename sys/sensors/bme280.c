@@ -85,6 +85,7 @@ const sensor_t __attribute__((used,unused,section(".sensors"))) bme280_sensor = 
 	.presetup = bme280_presetup,
 	.setup = bme280_setup,
 	.acquire = bme280_acquire,
+	.unsetup = NULL,
 	.set = bme280_set,
 	.get = bme280_get
 };
@@ -2372,6 +2373,20 @@ int bm280_get_mode(sensor_instance_t *unit, char *buf) {
  * Optional parameters can be given: addres is detected automaticaly
  */
 //-----------------------------------------------------
+/*
+ * (Lua-RTOS) See the sensor-property note in notes/design-flaws.md: the
+ * property indexes are resolved from the declared ids at presetup and kept
+ * in this file-scope table (the struct's values are per instance because
+ * unit->properties are per instance and one BME280 instance exists at a
+ * time), so no positional index is hand-maintained.
+ */
+static struct {
+    int mode;
+    int standbytime;
+    int address;
+    int smode;
+} bme280_props;
+
 driver_error_t *bme280_presetup(sensor_instance_t *unit) {
 	// Set default values, if not provided
 	if (unit->setup[0].i2c.devid == 0) {
@@ -2398,10 +2413,23 @@ driver_error_t *bme280_setup(sensor_instance_t *unit) {
 		return driver_error(SENSOR_DRIVER, SENSOR_ERR_NOT_ENOUGH_MEMORY, "NULL");
     }
 
-	// Set default mode & standby time & address
-	unit->properties[0].integerd.value = BME280_SLEEP_MODE;
-	unit->properties[1].integerd.value = BME280_STANDBY_TIME_125_MS;
-	unit->properties[2].integerd.value = unit->setup[0].i2c.devid;
+	// Set default mode & standby time & address: the property indexes are
+    // resolved from the declared ids (see the sensor-property note in
+    // notes/design-flaws.md), never hand-maintained positionally
+	bme280_props.mode = sensor_property_index(unit->sensor, "mode");
+	bme280_props.standbytime = sensor_property_index(unit->sensor, "standbytime");
+	bme280_props.address = sensor_property_index(unit->sensor, "address");
+	bme280_props.smode = sensor_property_index(unit->sensor, "smode");
+	if ((bme280_props.mode < 0) || (bme280_props.standbytime < 0) ||
+		(bme280_props.address < 0) || (bme280_props.smode < 0)) {
+		free(p_bme280);
+		return driver_error(SENSOR_DRIVER, SENSOR_ERR_NOT_FOUND,
+				"BME280 property id not found");
+	}
+
+	unit->properties[bme280_props.mode].integerd.value = BME280_SLEEP_MODE;
+	unit->properties[bme280_props.standbytime].integerd.value = BME280_STANDBY_TIME_125_MS;
+	unit->properties[bme280_props.address].integerd.value = unit->setup[0].i2c.devid;
 
 	// Allocate space for buffer
 	char *buffer = (char *)calloc(32, 1);
@@ -2409,7 +2437,7 @@ driver_error_t *bme280_setup(sensor_instance_t *unit) {
 		return driver_error(SENSOR_DRIVER, SENSOR_ERR_NOT_ENOUGH_MEMORY, NULL);
 	}
 	sprintf(buffer, "SLEEP");
-	unit->properties[3].stringd.value = buffer;
+	unit->properties[bme280_props.smode].stringd.value = buffer;
 
 	p_bme280->unit = unit->setup[0].i2c.id;
 	p_bme280->transaction = I2C_TRANSACTION_INITIALIZER;
@@ -2419,7 +2447,7 @@ driver_error_t *bme280_setup(sensor_instance_t *unit) {
 	p_bme280->mode = 255;
 	p_bme280->bus_write = BME280_I2C_bus_write;
 	p_bme280->bus_read = BME280_I2C_bus_read;
-	p_bme280->dev_addr = unit->properties[2].integerd.value;
+	p_bme280->dev_addr = unit->properties[bme280_props.address].integerd.value;
 	p_bme280->delay_msec = BME280_delay_msek;
 
 	/*--------------------------------------------------------------------------*
@@ -2506,10 +2534,10 @@ driver_error_t *bme280_get(sensor_instance_t *unit, const char *id, sensor_value
 		property->integerd.value  = bm280_get_mode(unit, NULL);
 	}
 	else if (strcmp(id,"standbytime") == 0) {
-		property->integerd.value  = bme280_getsby_ms(unit->properties[1].integerd.value);
+		property->integerd.value  = bme280_getsby_ms(unit->properties[bme280_props.standbytime].integerd.value);
 	}
 	else if (strcmp(id,"address") == 0) {
-		property->integerd.value  = unit->properties[2].integerd.value;
+		property->integerd.value  = unit->properties[bme280_props.address].integerd.value;
 	}
 	else if (strcmp(id,"smode") == 0) {
 		// Free previous value, if needed
@@ -2554,21 +2582,21 @@ driver_error_t *bme280_set(sensor_instance_t *unit, const char *id, sensor_value
 						com_rslt = bme280_set_power_mode(md);
 						if (com_rslt == 0) {
 							p_bme280->mode = md;
-							unit->properties[0].integerd.value = md;
+							unit->properties[bme280_props.mode].integerd.value = md;
 							if (md == BME280_NORMAL_MODE) {
 								// set standby time for normal mode
-								u8 sby = unit->properties[1].integerd.value;
+								u8 sby = unit->properties[bme280_props.standbytime].integerd.value;
 								if (sby < 8) com_rslt = bme280_set_standby_durn(sby);
 							}
 							// set mode string
-							if (!unit->properties[3].stringd.value) {
+							if (!unit->properties[bme280_props.smode].stringd.value) {
 								// Allocate space for buffer
-								unit->properties[3].stringd.value = (char *)calloc(32, 1);
-								if (!unit->properties[3].stringd.value) {
+								unit->properties[bme280_props.smode].stringd.value = (char *)calloc(32, 1);
+								if (!unit->properties[bme280_props.smode].stringd.value) {
 									return driver_error(SENSOR_DRIVER, SENSOR_ERR_NOT_ENOUGH_MEMORY, NULL);
 								}
 							}
-							bm280_get_mode(unit, unit->properties[3].stringd.value);
+							bm280_get_mode(unit, unit->properties[bme280_props.smode].stringd.value);
 						}
 					}
 				}
@@ -2579,14 +2607,14 @@ driver_error_t *bme280_set(sensor_instance_t *unit, const char *id, sensor_value
 		}
 	}
     else if (strcmp(id,"standbytime") == 0) {
-		if (unit->properties[0].integerd.value == BME280_NORMAL_MODE) {
+		if (unit->properties[bme280_props.mode].integerd.value == BME280_NORMAL_MODE) {
 			u8 sby = bme280_getsby(property->integerd.value);
 			bme280_set_standby_durn(sby);
-			unit->properties[1].integerd.value = bme280_getsby(property->integerd.value);
+			unit->properties[bme280_props.standbytime].integerd.value = bme280_getsby(property->integerd.value);
 		}
     }
     else if (strcmp(id,"address") == 0) {
-    	unit->properties[2].integerd.value =property->integerd.value;
+    	unit->properties[bme280_props.address].integerd.value =property->integerd.value;
     }
 
 	return NULL;

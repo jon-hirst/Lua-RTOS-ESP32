@@ -4965,11 +4965,88 @@ time even while the connection thread was busy on other work), and DNS lookups
 done for each name resolve within budget.
 
 
-TODO: Design flaw F16 — sensor properties resolved by string id, not positional index
+DONE: Design flaw F16 — sensor properties resolved by string id, not positional index
 Every driver hardcodes unit->properties[0..3]; ids maintained by hand in three
 places; a fourth index packed into interface-flag bits; declared union .type
 never enforced — proven root cause of the bme280/ML8511 wrong-index family
 (Flaw 16).
+
+The rule, stated once in notes/design-flaws.md Flaw 16: a driver property
+access resolves its index through sensor_property_index(sensor, id) —
+directly, or once at setup into a per-instance struct — never through a
+hand-maintained positional index; and the framework validates what it can
+mechanically (flag-packed indexes at setup, union type tags after each get).
+
+Carried out across five steps: the framework helper, the setup-time
+SENSOR_FLAG_PROPERTY validation and the post-get type-mismatch check
+(step 1); ML8511 migrated to a per-instance id-resolved index cache with
+the calibration union mixing fixed and the cache freed by a new unsetup
+(step 2); bme280 migrated to bme280_props resolved at presetup, all 16
+positional uses replaced (step 3); the remaining ~14 drivers documented as
+covered by the two checks (a reordered row now breaks setup loudly, a wrong
+union member now syslogs loudly) and to be migrated opportunistically
+(step 4); the user's idf.py build passed and the header closed (step 5).
+No flaw-number tags in the touched source comments.
+
+Note (checked against the current code, 2026-12-18): the Lua-facing set path
+already converts the incoming value to the declared property type
+(lsensor_set_prepare via sensor_get_property), so the live defects are: the
+driver-side positional accesses (16+ drivers), no check tying the
+SENSOR_FLAG_PROPERTY index to an existing property row, and no runtime
+warning when a driver get/set leaves a property value whose union member
+disagrees with the declared type. ML8511 calibration writes integerd and
+reads floatd on the same slot (the audit's exact example).
+
+DONE: F16 step 1 — framework: index-by-id helper, setup-time validation, post-call type check (sys/drivers/sensor.{c,h})
+Carried out. New `sensor_property_index(sensor, id)` returns the index of a
+declared property id or -1 (declared in sensor.h next to sensor_get_
+property). New SENSOR_ERR_INVALID_PROPERTY_INDEX (bit 15, registered). At
+sensor_setup, before any interface is touched, every ON_OFF interface's
+packed SENSOR_FLAG_PROPERTY index is validated against an existing declared
+property row; a table edit that shifts a row now errors at setup instead of
+silently writing the wrong slot (the instance is freed, the error carries
+the driver message). After every driver get call, the framework compares
+the stored value's union type tag against the declaration and logs a loud
+syslog on mismatch, so union-member offenders surface at runtime. The
+Lua-facing set path already converts the incoming value to the declared
+type (sensor_get_property in lsensor_set_prepare) — unchanged.
+
+DONE: F16 step 2 — migrate ML8511 (sys/sensors/ML8511.c)
+Carried out. New ML8511_property_idx resolved once at presetup
+(ML8511_resolve_properties) from the declared ids ("calibration", "enable
+signal"), stored on unit->args, freed by a new ML8511_unsetup (wired into
+the sensor decl); all positional uses replaced; the union mixing fixed —
+calibration is declared float and presetup now writes floatd (0.0f) instead
+of integerd. Zero positional property accesses remain in the file.
+
+DONE: F16 step 3 — migrate bme280 (sys/sensors/bme280.c)
+Carried out. A file-scope bme280_props table resolved once at presetup from
+the declared ids ("mode", "standbytime", "address", "smode"); an unresolved
+id errors and frees the freshly allocated user data; all 16 positional
+uses (presetup, setup's dev_addr, get's standby/address, set's
+mode/standby/smode/address paths) now index through bme280_props. Zero
+positional property accesses remain in the file.
+
+DONE: F16 step 4 — remaining drivers: covered by the checks, not migrated (documented, not done)
+Checked and recorded: the other sensor drivers (BH1620FVC, BH1721FVC, ldr,
+us015, ping28015, ds1820, MPXV6115V, key_matrix_4_4, analog_joystick and
+friends) keep their positional style. The framework checks now make the
+recorded bug family loud for every driver — a reordered or removed
+property row breaks setup with SENSOR_ERR_INVALID_PROPERTY_INDEX, a
+wrong-union-member write surfaces as a type-mismatch syslog at the first
+get — and each driver is to migrate opportunistically when next touched.
+
+DONE: F16 step 5 — compile check and close out
+The user ran idf.py build — passed. F16 header closed. Compile-verified
+only; hardware-exercisable checks: sensor.attach with a sensor whose
+property table rows were manually reordered (now setup errors with
+SENSOR_ERR_INVALID_PROPERTY_INDEX instead of writing the wrong slot),
+sensor.get/set on the migrated ML8511 (calibration defaults to a real 0.0
+float instead of the integerd-written bytes) and BME280 (mode/standby/
+address/smode still behave identically but no longer shift if a row moves),
+and a driver writing the wrong union member surfaces as a type-mismatch
+syslog line at the first get.
+
 
 TODO: Design flaw F17 — unwind-safe gdisplay begin/end (or scope object) with teardown
 Global uint8_t nesting counter conflated with the display lock; ~25 hand-paired

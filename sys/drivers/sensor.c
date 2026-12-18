@@ -89,6 +89,7 @@ DRIVER_REGISTER_BEGIN(SENSOR,sensor,0,NULL,NULL);
     DRIVER_REGISTER_ERROR(SENSOR, sensor, NoCallbacksAlowed, "callbacks not allowed for this sensor", SENSOR_ERR_CALLBACKS_NOT_ALLOWED);
     DRIVER_REGISTER_ERROR(SENSOR, sensor, InvalidValue, "invalid value", SENSOR_ERR_INVALID_VALUE);
     DRIVER_REGISTER_ERROR(SENSOR, sensor, SensorDetached, "sensor detached", SENSOR_ERR_DETACHED);
+    DRIVER_REGISTER_ERROR(SENSOR, sensor, InvalidPropertyIndex, "invalid property index", SENSOR_ERR_INVALID_PROPERTY_INDEX);
 DRIVER_REGISTER_END(SENSOR,sensor,0,NULL,NULL);
 
 // One isr_work instance (isr_work.h): the queue owns each item's copied
@@ -378,6 +379,25 @@ const sensor_t *get_sensor(const char *id) {
     return NULL;
 }
 
+/*
+ * (Lua-RTOS) See the sensor-property note in notes/design-flaws.md:
+ * resolves a property id to its index in the sensor's property table, or
+ * -1 when the id is not declared. Every driver-side property access
+ * resolves through this (directly, or once at setup into a per-instance
+ * struct) instead of a hand-maintained positional index, so a reordered
+ * property table shifts nothing.
+ */
+int sensor_property_index(const sensor_t *sensor, const char *property) {
+    for (int idx = 0; idx < SENSOR_MAX_PROPERTIES; idx++) {
+        if (sensor->properties[idx].id &&
+            (strcmp(sensor->properties[idx].id, property) == 0)) {
+            return idx;
+        }
+    }
+
+    return -1;
+}
+
 const sensor_data_t *sensor_get_property(const sensor_t *sensor, const char *property) {
     int idx = 0;
 
@@ -460,6 +480,24 @@ driver_error_t *sensor_setup(const sensor_t *sensor, sensor_setup_t *setup, sens
     }
 
     instance->unit = counter++;
+
+    // Setup-time validation (see the sensor-property note in
+    // notes/design-flaws.md): every INTERFACE_FLAG_PROPERTY-pack index must
+    // name an existing, declared property row. A table edit that reorders
+    // or removes a row invalidates every packed flag; this check turns that
+    // from a silent shift into a named driver error at setup.
+    for(i=0;i<SENSOR_MAX_INTERFACES;i++) {
+        if (sensor->interface[i].flags & SENSOR_FLAG_ON_OFF) {
+            int pidx = SENSOR_FLAG_GET_PROPERTY(sensor->interface[i]);
+            if ((pidx < 0) || (pidx >= SENSOR_MAX_PROPERTIES) ||
+                (sensor->properties[pidx].id == NULL)) {
+                mtx_destroy(&instance->mtx);
+                free(instance);
+                return driver_error(SENSOR_DRIVER, SENSOR_ERR_INVALID_PROPERTY_INDEX,
+                        "interface packs a property index which is not a declared property");
+            }
+        }
+    }
 
     // Setup sensor interfaces
     for(i=0;i<SENSOR_MAX_INTERFACES;i++) {
@@ -745,6 +783,17 @@ driver_error_t *sensor_get(sensor_instance_t *unit, const char *id, sensor_value
         if (unit->sensor->properties[idx].id) {
             if (strcmp(unit->sensor->properties[idx].id,id) == 0) {
                 unit->sensor->get(unit, id, &unit->properties[idx]);
+
+                // Post-call type check (see the sensor-property note in
+                // notes/design-flaws.md): a driver that stores through the
+                // wrong union member leaves a value whose type disagrees
+                // with the declaration; surface it loudly instead of
+                // returning garbage silently.
+                if (unit->properties[idx].type != unit->sensor->properties[idx].type) {
+                    syslog(LOG_ERR, "sensor %s property %s: driver get/set used union member mismatch (got %d, declared %d)",
+                            unit->sensor->id, unit->sensor->properties[idx].id,
+                            unit->properties[idx].type, unit->sensor->properties[idx].type);
+                }
 
                 *value = &unit->properties[idx];
 

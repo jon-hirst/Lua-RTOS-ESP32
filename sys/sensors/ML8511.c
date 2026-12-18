@@ -62,6 +62,42 @@
 driver_error_t *ML8511_presetup(sensor_instance_t *unit);
 driver_error_t *ML8511_acquire(sensor_instance_t *unit, sensor_value_t *values);
 driver_error_t *ML8511_set(sensor_instance_t *unit, const char *id, sensor_value_t *setting);
+driver_error_t *ML8511_unsetup(sensor_instance_t *unit);
+
+/*
+ * (Lua-RTOS) See the sensor-property note in notes/design-flaws.md: the
+ * property indexes are resolved from the declared ids at presetup and held
+ * per instance, so no positional index is hand-maintained.
+ */
+typedef struct {
+    int calibration;
+    int enable;
+} ML8511_property_idx;
+
+/*
+ * The per-instance property-index cache: presetup installs it into
+ * unit->args after resolving the declared ids; a driver error there means
+ * the property table was edited, not that this code is wrong.
+ */
+static driver_error_t *ML8511_resolve_properties(sensor_instance_t *unit) {
+    ML8511_property_idx *idx = (ML8511_property_idx *)calloc(1, sizeof(ML8511_property_idx));
+    if (!idx) {
+        return driver_error(SENSOR_DRIVER, SENSOR_ERR_NOT_ENOUGH_MEMORY, NULL);
+    }
+
+    idx->calibration = sensor_property_index(unit->sensor, "calibration");
+    idx->enable = sensor_property_index(unit->sensor, "enable signal");
+
+    if ((idx->calibration < 0) || (idx->enable < 0)) {
+        free(idx);
+        return driver_error(SENSOR_DRIVER, SENSOR_ERR_NOT_FOUND,
+                "ML8511 property id not found");
+    }
+
+    unit->args = idx;
+
+    return NULL;
+}
 
 // Sensor specification and registration
 static const sensor_t __attribute__((used,unused,section(".sensors"))) ML8511_sensor = {
@@ -77,6 +113,8 @@ static const sensor_t __attribute__((used,unused,section(".sensors"))) ML8511_se
 		{.id = "enable signal",.type = SENSOR_DATA_INT},
 	},
 	.presetup = ML8511_presetup,
+	.setup = NULL,
+	.unsetup = ML8511_unsetup,
 	.acquire = ML8511_acquire,
 	.set = ML8511_set
 };
@@ -86,10 +124,24 @@ static const sensor_t __attribute__((used,unused,section(".sensors"))) ML8511_se
  */
 
 driver_error_t *ML8511_presetup(sensor_instance_t *unit) {
+	driver_error_t *error;
+
 	unit->setup[0].adc.max = CONFIG_LUA_RTOS_VDD;
 
-	unit->properties[0].integerd.value = 0;  // Calibration = 0
-	unit->properties[1].integerd.value = -1; // No enable signal
+	if ((error = ML8511_resolve_properties(unit))) {
+		return error;
+	}
+
+	ML8511_property_idx *idx = (ML8511_property_idx *)unit->args;
+
+	// Calibration = 0.0: calibration is declared SENSOR_DATA_FLOAT, the
+	// presetup used to write the union's integerd member (the audit's
+	// union-member mixing example); write the float member.
+	unit->properties[idx->calibration].floatd.value = 0.0f;
+	unit->properties[idx->calibration].type = SENSOR_DATA_FLOAT;
+
+	unit->properties[idx->enable].type = SENSOR_DATA_INT;
+	unit->properties[idx->enable].integerd.value = -1; // No enable signal
 
 	return NULL;
 }
@@ -100,8 +152,10 @@ driver_error_t *ML8511_acquire(sensor_instance_t *unit, sensor_value_t *values) 
 	double volts;
 
 	// Enable, if enable signal is used
-	if (unit->properties[1].integerd.value >= 0) {
-		error = gpio_pin_set(unit->properties[1].integerd.value);
+	ML8511_property_idx *idx = (ML8511_property_idx *)unit->args;
+
+	if (unit->properties[idx->enable].integerd.value >= 0) {
+		error = gpio_pin_set(unit->properties[idx->enable].integerd.value);
 		if (error) {
 			return error;
 		}
@@ -116,8 +170,8 @@ driver_error_t *ML8511_acquire(sensor_instance_t *unit, sensor_value_t *values) 
 	}
 
 	// Disable, if enable signal is used
-	if (unit->properties[1].integerd.value >= 0) {
-		error = gpio_pin_clr(unit->properties[1].integerd.value);
+	if (unit->properties[idx->enable].integerd.value >= 0) {
+		error = gpio_pin_clr(unit->properties[idx->enable].integerd.value);
 		if (error) {
 			return error;
 		}
@@ -128,26 +182,39 @@ driver_error_t *ML8511_acquire(sensor_instance_t *unit, sensor_value_t *values) 
 
 	// Convert, 2 decimal places
 	values[0].floatd.value = roundf(100 * (((volts - 2.2) / 0.129) + 10)) / 100;
-	values[0].floatd.value += unit->properties[0].floatd.value;
+	values[0].floatd.value += unit->properties[idx->calibration].floatd.value;
 
 	return NULL;
+}
+
+// The per-instance property-index cache is owned by this driver: free it
+// when the instance goes away
+driver_error_t *ML8511_unsetup(sensor_instance_t *unit) {
+    if (unit->args) {
+        free(unit->args);
+        unit->args = NULL;
+    }
+
+    return NULL;
 }
 
 driver_error_t *ML8511_set(sensor_instance_t *unit, const char *id, sensor_value_t *setting) {
 	driver_error_t *error;
 
-	if (strcmp(id,"calibration") == 0) {
-		memcpy(&unit->properties[0], setting, sizeof(sensor_value_t));
-	} else if (strcmp(id,"enable signal") == 0) {
-		memcpy(&unit->properties[1], setting, sizeof(sensor_value_t));
+	ML8511_property_idx *idx = (ML8511_property_idx *)unit->args;
 
-		if (unit->properties[1].integerd.value >= 0) {
-			error = gpio_pin_output(unit->properties[1].integerd.value);
+	if (strcmp(id,"calibration") == 0) {
+		memcpy(&unit->properties[idx->calibration], setting, sizeof(sensor_value_t));
+	} else if (strcmp(id,"enable signal") == 0) {
+		memcpy(&unit->properties[idx->enable], setting, sizeof(sensor_value_t));
+
+		if (unit->properties[idx->enable].integerd.value >= 0) {
+			error = gpio_pin_output(unit->properties[idx->enable].integerd.value);
 			if (error) {
 				return error;
 			}
 
-			error = gpio_pin_clr(unit->properties[1].integerd.value);
+			error = gpio_pin_clr(unit->properties[idx->enable].integerd.value);
 			if (error) {
 				return error;
 			}

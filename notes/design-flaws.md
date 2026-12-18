@@ -620,6 +620,29 @@ commenting out one row — exactly the recorded bme280 bug — silently shifts
 everything. No compile-time or runtime check ties the index in code to the id
 in the table.
 
+**Fixed (F16, PLAN.md):** the rule: a driver property access resolves its
+index through `sensor_property_index(sensor, id)` — directly, or once at
+setup into a per-instance struct — never through a hand-maintained
+positional index; and the framework validates what it can mechanically.
+
+- `sensor_property_index()` resolves a declared id to its index (or -1).
+- `sensor_setup` validates every ON_OFF interface's packed
+  SENSOR_FLAG_PROPERTY index against an existing declared property row
+  before any interface is touched: a reordered or removed row errors with
+  SENSOR_ERR_INVALID_PROPERTY_INDEX instead of silently writing the wrong
+  slot.
+- After every driver get the framework checks the stored value's union type
+  tag against the declaration and syslog-logs a loud mismatch, so union-
+  member offenders surface at runtime; the Lua-facing set path had always
+  converted the incoming value to the declared type
+  (lsensor_set_prepare).
+- Migrated: ML8511 (per-instance index cache on `unit->args`, freed by a
+  new unsetup; the calibration union mixing fixed — declared float, now
+  written as float) and bme280 (a bme280_props table resolved at presetup,
+  all 16 positional uses replaced). The other ~14 drivers keep their
+  positional style for now — the setup-time and runtime checks make the
+  recorded bug family loud for them too; they migrate opportunistically.
+
 ## 17. `gdisplay_begin/end`: a global uint8_t nesting counter conflated with the display lock
 
 `gdisplay_lock()` = mutex + `begin`, `gdisplay_unlock()` = `end` + unlock —
