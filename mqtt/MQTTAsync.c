@@ -2114,11 +2114,27 @@ static thread_return_type WINAPI MQTTAsync_receiveThread(void* n)
                   }
 #endif
 								}
-								data.token = command->command.token;
-								Log(TRACE_MIN, -1, "Calling subscribe success for client %s", m->c->clientID);
-								(*(command->command.onSuccess))(command->command.context, &data);
-								if (array)
-									free(array);
+
+								/* (Lua-RTOS) For a multi-qos subscribe, an
+								   OOM used to leave qosList NULL and still
+								   call the success callback, handing the
+								   application a half-built result. A NULL
+								   list for count > 1 is now reported and
+								   the callback is not called. */
+#if __XTENSA__
+								if (sub->qoss->count <= 1 || data.alt.qosList != NULL)
+#endif
+								{
+									data.token = command->command.token;
+									Log(TRACE_MIN, -1, "Calling subscribe success for client %s", m->c->clientID);
+									(*(command->command.onSuccess))(command->command.context, &data);
+									if (array)
+										free(array);
+								}
+#if __XTENSA__
+								else
+									Log(LOG_ERROR, -1, "MQTTAsync: out of memory, suback success callback not called");
+#endif
 							}
 							MQTTAsync_freeCommand(command);
 							break;
@@ -2417,6 +2433,23 @@ void Protocol_processPublication(Publish* publish, Clients* client)
 
 	if (rc == 0) /* if message was not delivered, queue it up */
 	{
+		/* (Lua-RTOS) On OOM the guarded code used to fall through to
+		   publish->topic = NULL and drop the message with leaked buffers
+		   (the topic was never freed; on a payload OOM a NULL payload
+		   even reached the application). Both malloc failures now bail
+		   out before any ownership transfer: publish keeps its topic,
+		   which the caller's MQTTPacket_freePublish releases, and a
+		   partially built message is freed here. */
+#if __XTENSA__
+		if (publish->header.bits.qos != 2 && mm->payload == NULL && publish->payloadlen > 0)
+		{
+			Log(LOG_ERROR, -1, "processPublication: out of memory, message dropped");
+			free(mm);
+			FUNC_EXIT;
+			return;
+		}
+#endif
+
 		qEntry* qe = malloc(sizeof(qEntry));
 #if __XTENSA__
     if (qe) {
@@ -2430,6 +2463,13 @@ void Protocol_processPublication(Publish* publish, Clients* client)
 			MQTTPersistence_persistQueueEntry(client, (MQTTPersistence_qEntry*)qe);
 #endif
 #if __XTENSA__
+    } else {
+		Log(LOG_ERROR, -1, "processPublication: out of memory, message dropped");
+		if (publish->header.bits.qos != 2)
+			free(mm->payload);
+		free(mm);
+		FUNC_EXIT;
+		return;
     }
 #endif
 	}

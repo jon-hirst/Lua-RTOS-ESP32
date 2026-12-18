@@ -403,6 +403,7 @@ static void observe_task(void *arg) {
 
     if (parse_uri(h->uri, host, sizeof(host), &port, path, sizeof(path)) < 0) {
         h->active = 0;
+        h->done = 1;
         vTaskDelete(NULL);
         return;
     }
@@ -413,12 +414,13 @@ static void observe_task(void *arg) {
     snprintf(port_str, sizeof(port_str), "%u", port);
     if (getaddrinfo(host, port_str, &hints, &ai) != 0 || !ai) {
         h->active = 0;
+        h->done = 1;
         vTaskDelete(NULL);
         return;
     }
 
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
-    if (sock < 0) { freeaddrinfo(ai); h->active = 0; vTaskDelete(NULL); return; }
+    if (sock < 0) { freeaddrinfo(ai); h->active = 0; h->done = 1; vTaskDelete(NULL); return; }
 
     /* Save server address before freeing ai, for ACK and de-register use */
     struct sockaddr_storage server_addr;
@@ -439,7 +441,7 @@ static void observe_task(void *arg) {
     add_path_options(&req, path);
 
     int enc = coap_encode_pdu(&req);
-    if (enc < 0) { close(sock); freeaddrinfo(ai); h->active = 0; vTaskDelete(NULL); return; }
+    if (enc < 0) { close(sock); freeaddrinfo(ai); h->active = 0; h->done = 1; vTaskDelete(NULL); return; }
     sendto(sock, req.wire, (size_t)enc, 0, ai->ai_addr, ai->ai_addrlen);
     freeaddrinfo(ai);
 
@@ -489,6 +491,7 @@ static void observe_task(void *arg) {
 
     close(sock);
     h->active = 0;
+    h->done = 1;
     vTaskDelete(NULL);
 }
 
@@ -498,6 +501,7 @@ coap_observe_handle_t *coap_observe_start(const char *uri,
     coap_observe_handle_t *h = calloc(1, sizeof(coap_observe_handle_t));
     if (!h) return NULL;
     h->active    = 1;
+    h->done      = 0;
     h->cb        = cb;
     h->user_data = user_data;
     strlcpy(h->uri, uri, sizeof(h->uri));
@@ -516,6 +520,19 @@ coap_observe_handle_t *coap_observe_start(const char *uri,
 
 void coap_observe_cancel(coap_observe_handle_t *handle) {
     if (!handle) return;
+
     handle->active = 0;
-    /* Task will exit on next 1-second poll */
+
+    /* Join the observe task before the handle's memory goes away: the task
+     * polls `active` at 1 s granularity and may still be inside a callback
+     * (or about to read h->cb / h->user_data), so the caller must not free
+     * or drop anything the task dereferences until `done` is set. Bounded
+     * wait: 5 s covers the 1 s poll and a full notification cycle. */
+    for (int waited_ms = 0;
+         !handle->done && waited_ms < 5000;
+         waited_ms += 20) {
+        usleep(20 * 1000);
+    }
+
+    free(handle);
 }

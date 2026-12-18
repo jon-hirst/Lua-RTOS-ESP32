@@ -197,6 +197,12 @@ int Socket_addSocket(int newSd)
 			if (rc == SOCKET_ERROR)
 				Log(LOG_ERROR, -1, "addSocket: setnonblocking");
 #if __XTENSA__
+      } else {
+			/* (Lua-RTOS) on OOM the guarded code used to skip the
+			   registration and still return success: the socket was
+			   never selected on. Report the failure instead. */
+			Log(LOG_ERROR, -1, "addSocket: out of memory, socket %d not registered", newSd);
+			rc = SOCKET_ERROR;
       }
 #endif
 		}
@@ -537,24 +543,37 @@ int Socket_putdatas(int socket, char* buf0, size_t buf0len, int count, char** bu
 			rc = TCPSOCKET_COMPLETE;
 		else
 		{
-			int* sockmem = (int*)malloc(sizeof(int));
 			Log(TRACE_MIN, -1, "Partial write: %ld bytes of %d actually written on socket %d",
 					bytes, total, socket);
+
+			/* (Lua-RTOS) The pending-write bookkeeping is two halves that
+			   must both happen: SocketBuffer_pendingWrite (which takes
+			   ownership of the buffers) and the write_pending list entry
+			   the select loop uses to retry. On OOM the guarded code did
+			   the first half and skipped the second: the buffers were
+			   registered as pending but never retried, stalling the
+		   socket. Now the malloc happens first; on failure we register
+		   nothing and return SOCKET_ERROR, leaving the buffers with the
+		   caller, whose error path frees them (the same contract as a
+			   writev failure). */
+			int* sockmem = (int*)malloc(sizeof(int));
+			if (sockmem != NULL)
+			{
 #if defined(OPENSSL)
-			SocketBuffer_pendingWrite(socket, NULL, count+1, iovecs, frees1, total, bytes);
+				SocketBuffer_pendingWrite(socket, NULL, count+1, iovecs, frees1, total, bytes);
 #else
-			SocketBuffer_pendingWrite(socket, count+1, iovecs, frees1, total, bytes);
+				SocketBuffer_pendingWrite(socket, count+1, iovecs, frees1, total, bytes);
 #endif
-#if __XTENSA__
-      if (sockmem) {
-#endif
-			*sockmem = socket;
-			ListAppend(s.write_pending, sockmem, sizeof(int));
-#if __XTENSA__
-      }
-#endif
-			FD_SET(socket, &(s.pending_wset));
-			rc = TCPSOCKET_INTERRUPTED;
+				*sockmem = socket;
+				ListAppend(s.write_pending, sockmem, sizeof(int));
+				FD_SET(socket, &(s.pending_wset));
+				rc = TCPSOCKET_INTERRUPTED;
+			}
+			else
+			{
+				Log(LOG_SEVERE, -1, "putdatas: out of memory, socket %d write failed", socket);
+				rc = SOCKET_ERROR;
+			}
 		}
 	}
 exit:

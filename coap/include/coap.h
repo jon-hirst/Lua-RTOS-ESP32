@@ -187,6 +187,8 @@ typedef void (*coap_observe_cb_t)(const uint8_t *payload, size_t len,
 
 typedef struct coap_observe_handle_t {
     volatile int       active;
+    volatile int       done;       /* task exit mark: set right before the */
+                                   /* observe task deletes itself */
     void              *task_handle;  /* FreeRTOS TaskHandle_t cast to void* */
     char               uri[256];
     coap_observe_cb_t  cb;

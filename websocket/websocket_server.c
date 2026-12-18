@@ -22,28 +22,50 @@ struct ws_server_ctx_t {
     ws_msg_cb_t     on_message;
     ws_close_cb_t   on_close;
     void           *user_data;
+    portMUX_TYPE    fds_mux;      /* guards client_fds + num_clients */
     int             client_fds[WS_MAX_CLIENTS];
     int             num_clients;
 };
 
 /* -------------------------------------------------------- client FD tracking */
 
+/*
+ * (Lua-RTOS) client_fds has one lock (fds_mux) and one pruner: the table
+ * is mutated from httpd worker threads (the URI handler) and read from the
+ * owner's task (broadcast/send), so every access pair is under the
+ * spinlock. Dead fds are pruned on send failure, so slots abandoned by
+ * abrupt disconnects (no CLOSE frame seen) free up on the next send
+ * attempt instead of starving new clients out of the table.
+ */
+
 static void srv_add_client(struct ws_server_ctx_t *ctx, int fd) {
+    portENTER_CRITICAL(&ctx->fds_mux);
+
     for (int i = 0; i < ctx->num_clients; i++) {
-        if (ctx->client_fds[i] == fd) return;
+        if (ctx->client_fds[i] == fd) {
+            portEXIT_CRITICAL(&ctx->fds_mux);
+            return;
+        }
     }
     if (ctx->num_clients < WS_MAX_CLIENTS) {
         ctx->client_fds[ctx->num_clients++] = fd;
     }
+
+    portEXIT_CRITICAL(&ctx->fds_mux);
 }
 
 static void srv_remove_client(struct ws_server_ctx_t *ctx, int fd) {
+    portENTER_CRITICAL(&ctx->fds_mux);
+
     for (int i = 0; i < ctx->num_clients; i++) {
         if (ctx->client_fds[i] == fd) {
             ctx->client_fds[i] = ctx->client_fds[--ctx->num_clients];
+            portEXIT_CRITICAL(&ctx->fds_mux);
             return;
         }
     }
+
+    portEXIT_CRITICAL(&ctx->fds_mux);
 }
 
 /* -------------------------------------------------------- URI handler */
@@ -135,6 +157,8 @@ int ws_server_create(uint16_t port,
         (struct ws_server_ctx_t *)calloc(1, sizeof(struct ws_server_ctx_t));
     if (!ctx) return -1;
 
+    ctx->fds_mux = (portMUX_TYPE)portMUX_INITIALIZER_UNLOCKED;
+
     ctx->on_open    = on_open;
     ctx->on_message = on_message;
     ctx->on_close   = on_close;
@@ -177,7 +201,7 @@ void ws_server_destroy(ws_server_handle_t handle) {
 }
 
 int ws_server_send(ws_server_handle_t handle, int fd,
-                   const char *payload, size_t len) {
+                   const char *payload, size_t len, uint8_t dead_fd_prunes) {
     if (!handle || !payload) return -1;
 
     httpd_ws_frame_t frame = {
@@ -187,15 +211,39 @@ int ws_server_send(ws_server_handle_t handle, int fd,
         .final   = true,
     };
     esp_err_t ret = httpd_ws_send_frame_async(handle->httpd, fd, &frame);
-    return (ret == ESP_OK) ? 0 : -1;
+    if (ret == ESP_OK) {
+        return 0;
+    }
+
+    if (dead_fd_prunes) {
+        /* A failed send means the peer is gone (or the fd no longer
+         * matches a session): prune it, so abandoned slots free up. */
+        ESP_LOGD(TAG, "send to fd %d failed (%d), pruning", fd, ret);
+        srv_remove_client(handle, fd);
+    }
+    return -1;
 }
 
 int ws_server_broadcast(ws_server_handle_t handle,
                         const char *payload, size_t len) {
     if (!handle || !payload) return -1;
+
+    /* Snapshot the client list under the lock and send outside it: sends
+     * must not run under a spinlock, and the pruning above may mutate the
+     * table while we iterate. */
+    int snapshot[WS_MAX_CLIENTS];
+    int count;
+
+    portENTER_CRITICAL(&handle->fds_mux);
+    count = handle->num_clients;
+    for (int i = 0; i < count; i++) {
+        snapshot[i] = handle->client_fds[i];
+    }
+    portEXIT_CRITICAL(&handle->fds_mux);
+
     int err = 0;
-    for (int i = 0; i < handle->num_clients; i++) {
-        if (ws_server_send(handle, handle->client_fds[i], payload, len) != 0) {
+    for (int i = 0; i < count; i++) {
+        if (ws_server_send(handle, snapshot[i], payload, len, 1) != 0) {
             err = -1;
         }
     }

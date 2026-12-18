@@ -416,7 +416,7 @@ driver_error_t *sensor_setup(const sensor_t *sensor, sensor_setup_t *setup, sens
     mtx_init(&instance->mtx, NULL, NULL, 0);
 
     // The shared {data, latch} spinlock (see the field comment in sensor.h)
-    instance->slck = (portMUX_TYPE){.owner = SPINLOCK_FREE, .count = 0};
+    instance->slck = (portMUX_TYPE)portMUX_INITIALIZER_UNLOCKED;
 
     // Store reference to sensor into instance
     instance->sensor = sensor;

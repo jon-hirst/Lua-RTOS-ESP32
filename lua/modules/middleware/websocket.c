@@ -260,7 +260,9 @@ static int lws_server_send(lua_State *L) {
     size_t        len;
     const char   *pay = luaL_checklstring(L, 3, &len);
 
-    if (ws_server_send(srv->handle, fd, pay, len) != 0) {
+    // A failed send to an explicit fd prunes it from the client table: the
+    // peer is gone, and the slot must not starve future clients
+    if (ws_server_send(srv->handle, fd, pay, len, 1) != 0) {
         return luaL_exception(L, LUA_WS_ERR_SEND_FAILED);
     }
     return 0;

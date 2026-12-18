@@ -542,6 +542,38 @@ and the dead callback parameter.
 - Paho's porting layer half-mutates structures on OOM (guards added without
   unwinding: `Socket.c:188-201,540-556`, `MQTTAsync.c:2108-2116,2414-2430`).
 
+**Fixed (F14, PLAN.md):** the rule: every server handle has exactly one
+owner, and teardown JOINS the backing task before freeing anything the task
+dereferences; a shared callback pointer is exchanged under a guard mutex and
+its structure dies only when every user's refcount hold is released; on OOM,
+allocation paths unwind (report the failure, free what was built, transfer no
+ownership that was never taken).
+
+- CoAP observe (`coap_net.c`): the handle is owned by its creator; every
+  observe-task exit path sets `done`, and `coap_observe_cancel` joins
+  (bounded 5 s) before freeing the handle — the per-`observe()` leak is
+  closed and no notification reaches freed glue.
+- telnet (`telnetsrv.c`): every read of the global callback goes through a
+  guard mutex plus a `luaS_callback` hold (dropped after the invocation);
+  `telnet_start` swaps out and destroys the old callback outside the mutex —
+  the refcount decides the lifetime, not the pointer.
+- websocket (`websocket_server.c`): one `portMUX` guards `client_fds[]`
+  against httpd worker mutations and owner-task reads; broadcast snapshots
+  under the lock and sends outside it; a failed send prunes the dead fd (the
+  Lua `server:send` opts in), so abrupt-disconnect slots free up on the next
+  send attempt instead of starving new clients. Residual: no passive idle
+  probe — an fd dead with no later send attempt lingers until CLOSE or a
+  failed send.
+- Paho: all four guarded OOM paths now unwind — `addSocket` returns
+  SOCKET_ERROR instead of silently leaving the socket unregistered;
+  `Socket_putdatas` mallocs before registering and, on failure, registers
+  nothing (the old order created a pendingWrite whose retry entry was
+  skipped, stalling the socket); the SUBACK success callback is not called
+  with a NULL qos list; `processPublication` bails before transferring
+  ownership (no NULL payload to the application, partially built message
+  freed, topic left for `MQTTPacket_freePublish` instead of leaked).
+- The LoRa gateway teardown bullet is Flaw 5 work (see there).
+
 ## 15. No timeout policy anywhere: blocking primitives default to "forever"
 
 `portMAX_DELAY` while holding driver mutexes (lora tx/join, stepper),

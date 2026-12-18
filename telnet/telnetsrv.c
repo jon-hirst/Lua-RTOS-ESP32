@@ -86,6 +86,14 @@ static u8_t volatile telnet_shutdown = 0;
 static int socket_server_telnet = 0;
 static lua_callback_t *telnet_callback = NULL;
 
+// Guard for every read and exchange of the global telnet_callback pointer.
+// The pointer itself is never the lifetime guarantee: a user takes the
+// pointer under this mutex and a luaS_callback hold, and returns the hold
+// when done, so telnet_start can swap and destroy a callback while detached
+// per-connection threads are using the previous one (see
+// notes/design-flaws.md, the server-lifecycle note).
+static pthread_mutex_t telnet_cb_mtx = PTHREAD_MUTEX_INITIALIZER;
+
 typedef struct {
   int port;
   int *server; //socket
@@ -196,11 +204,22 @@ static int process(telnet_request_handle *request) {
       else {
         last = clock()/CLOCKS_PER_SEC;
 
-        if (telnet_callback != NULL) {
-          // The whole entry — global writes, pushes, call, clears — under
-          // the VM lock; a busy session just queues behind it.
-          luaS_callback_lock(telnet_callback);
-          lua_State *state = luaS_callback_state(telnet_callback);
+        // Take the callback pointer and a hold under the guard mutex: the
+        // hold makes the callback structure survive a concurrent
+        // telnet_start swap-and-destroy, and our own destroy below (a
+        // second user of the refcount) releases it when this invocation is
+        // done. The whole entry — pushes, call, clears — then runs under
+        // the VM lock; a busy session just queues behind it.
+        pthread_mutex_lock(&telnet_cb_mtx);
+        lua_callback_t *cb = telnet_callback;
+        if (cb != NULL) {
+          luaS_callback_hold(cb);
+        }
+        pthread_mutex_unlock(&telnet_cb_mtx);
+
+        if (cb != NULL) {
+          luaS_callback_lock(cb);
+          lua_State *state = luaS_callback_state(cb);
 
           // set the globals
           lua_pushlightuserdata(state, (void*)request);
@@ -209,14 +228,17 @@ static int process(telnet_request_handle *request) {
           // call the callback callback
           lua_pushstring(state, buffer); //client address
           lua_pushstring(state, reqbuf); //client string
-          luaS_callback_call(telnet_callback, 2);
+          luaS_callback_call(cb, 2);
 
           // clear the globals
           lua_pushnil(state);
           lua_setglobal(state, "telnet_internal_handle");
-          luaS_callback_unlock(telnet_callback);
-        }
+          luaS_callback_unlock(cb);
 
+          // Drop this invocation's hold (the struct dies when the last
+          // user of the refcount is gone)
+          luaS_callback_destroy(cb);
+        }
       }
     }
     else if (request->config->autoclose) {
@@ -413,13 +435,25 @@ int telnet_start(lua_State* L) {
   telnetsrv.port = luaL_optinteger( L, 1, CONFIG_LUA_RTOS_TELNET_SERVER_PORT );
   if (telnetsrv.port) {
 
-    if (telnet_callback != NULL) {
-        luaS_callback_destroy(telnet_callback);
-        telnet_callback = NULL;
+    // Swap the previous callback out under the guard mutex, destroy it
+    // outside the mutex: every detached connection thread still using it
+    // holds a refcount (see the note at telnet_cb_mtx), so the structure
+    // dies only after its last user is done with it.
+    pthread_mutex_lock(&telnet_cb_mtx);
+    lua_callback_t *old_cb = telnet_callback;
+    telnet_callback = NULL;
+    pthread_mutex_unlock(&telnet_cb_mtx);
+
+    if (old_cb != NULL) {
+        luaS_callback_destroy(old_cb);
     }
 
     luaL_checktype(L, 2, LUA_TFUNCTION);
-    telnet_callback = luaS_callback_create(L, 2);
+    lua_callback_t *new_cb = luaS_callback_create(L, 2);
+
+    pthread_mutex_lock(&telnet_cb_mtx);
+    telnet_callback = new_cb;
+    pthread_mutex_unlock(&telnet_cb_mtx);
 
     telnetsrv.autoclose = luaL_optinteger( L, 3, 60 ); //auto-close connection after 60 seconds of inactivity
 

@@ -4743,10 +4743,114 @@ removed from the touched source comments at the user's request (see
 notes/design-flaws.md wording kept).
 
 
-TODO: Design flaw F14 — ownership/lifecycle convention for server handles and threads
+DONE: Design flaw F14 — ownership/lifecycle convention for server handles and threads
 CoAP observe handles never freed; telnet callback destroyed while detached
 connection threads hold it; websocket client_fds[] unlocked and pruned only by
 CLOSE frames; Paho port half-mutates structures on OOM (Flaw 14).
+
+The rule, stated once in notes/design-flaws.md Flaw 14: every server handle
+has exactly one owner, and teardown JOINS the backing task before freeing
+anything the task dereferences; a shared callback pointer is exchanged under
+a guard mutex and its structure dies only when every user's refcount hold is
+released; on OOM, allocation paths unwind — report the failure, free what
+was built, transfer no ownership that was never taken.
+
+Carried out across five steps: the coap observe handle gained a done flag on
+every task exit path and a join-then-free cancel, closing the per-observe()
+leak (step 1); telnet callback reads/exchanges go through a guard mutex with
+refcount holds, so telnet_start's swap-and-destroy can never kill a
+structure a detached connection thread is running (step 2); the websocket
+client_fds[] table is under one portMUX with snapshot broadcast and
+prune-on-send-failure, so abrupt-disconnect slots free up (residual: no
+passive idle probe — documented) (step 3); all four Paho __XTENSA__ OOM
+guards unwind (addSocket, Socket_putdatas partial-write, SUBACK, and
+processPublication) instead of half-registering structures and reporting
+success (step 4); the user's idf.py build passed, design-flaws.md Flaw 14
+carries the rule/fixes/residuals with the LoRa-gateway bullet kept as the
+Flaw 5 cross-reference, and the header closed (step 5). Source comments
+carried no flaw-number tags throughout.
+
+DONE: F14 step 1 — coap observe: an owned handle whose cancel joins the task (coap/coap_net.c, coap/include/coap.h)
+Carried out. coap_observe_handle_t gains `volatile int done`; every observe_
+task exit path (parse, getaddrinfo, socket, pdu-encode, recv break, and the
+deregister end) sets it just before vTaskDelete(NULL); coap_observe_cancel
+signals `active = 0`, joins (bounded 5 s spin at 20 ms — the task polls at
+1 s granularity and may be inside a callback reading h->cb/user_data) and
+then frees the handle — the leak of one handle per observe() is closed
+and no notification can reach freed glue. The Lua glue (cancel + __gc) is
+unchanged: it already nulled lo->handle after cancel.
+
+DONE: F14 step 2 — telnet: callback handoff under a lock with refcount holds (telnet/telnetsrv.c)
+Carried out. New telnet_cb_mtx (pthread mutex, this file's idiom) guards
+every read and exchange of telnet_callback. The connection thread takes the
+pointer plus a luaS_callback hold under the mutex, runs the whole invocation
+on the held pointer (the VM-lock bracket unchanged), drops the hold with a
+second luaS_callback_destroy: the callback structure now dies only when the
+last user of the refcount is done. telnet_start swaps the old callback out
+under the mutex, destroys it outside it, and installs the new one under the
+mutex (a create failure installs NULL). Destroying a callback that detached
+connection threads are using is now impossible.
+A small mutex around every read of the global telnet_callback: a connection
+thread takes the callback and a luaS_callback hold before use and drops the
+hold after; telnet_start swaps the old callback out under the lock and
+destroys it outside it — the refcount, not the global pointer lifetime, now
+decides when the structure dies. Destroying a callback detached threads are
+using becomes impossible.
+
+DONE: F14 step 3 — websocket: one lock over client_fds, snapshot broadcast, prune dead fds (websocket/websocket_server.c, websocket/include/websocket.h, lua/modules/middleware/websocket.c)
+Carried out. The server ctx gains a portMUX (initialized with the standard
+initializer at create); srv_add_client/srv_remove_client take it (both early
+return paths balance); broadcast snapshots the list under the lock and sends
+outside it (sends never run under a spinlock; pruning may mutate during the
+loop). ws_server_send gained a dead_fd_prunes flag: a failed send also
+removes the fd from the table, closing the "stale slots starve new clients"
+hazard on the next send attempt; the Lua server:send passes 1. Residual,
+documented: an fd dead with no later send attempt is not detected passively
+(there is no idle probe in httpd); CLOSE-frame pruning remains.
+A portMUX in the server context guards add/remove/iteration. Broadcast
+snapshots the fds under the lock and sends outside it; any send failure
+(single send or broadcast entry) prunes the dead fd under the lock, so slots
+abandoned by abrupt disconnects free up on the next send attempt. Residual,
+documented: an fd dead without any later send attempt is not detected
+passively (there is no idle probe); CLOSE-frame pruning remains.
+
+DONE: F14 step 4 — paho: OOM paths must unwind, not skip (mqtt/Socket.c, mqtt/MQTTAsync.c)
+Carried out. The four `#if __XTENSA__` OOM guards no longer let the caller
+continue as if they succeeded: addSocket sets rc = SOCKET_ERROR (the old
+code skipped the registration — the socket would never be selected on —
+and returned success); Socket_putdatas' partial-write path mallocs first and,
+on failure, registers nothing (no pendingWrite, no write_pending entry, no
+pending_wset bit) and returns SOCKET_ERROR — the old order registered the
+buffer set but skipped the select-loop's retry entry, stalling writes; the
+suback handler no longer calls the success callback with a NULL qos list for
+count > 1; processPublication bails before any ownership transfer on both
+malloc failures (a NULL payload no longer reaches the application, the
+partially built message is freed, publish keeps its topic so the caller's
+MQTTPacket_freePublish releases it — the old code nulled publish->topic
+unconditionally and leaked the topic plus the message)
+Four `#if __XTENSA__` OOM guards skip the mutation but the caller continues
+as if it succeeded: addSocket returns success with the socket never
+registered; Socket_putdatas registers a pending write whose write_pending
+entry is skipped (write-side stall); the suback success callback is called
+with a NULL qos list; processPublication sets publish->topic = NULL and
+leaks the message (and a NULL payload reaches the application on a payload
+malloc failure). Each path now: report/set a real failure condition and do
+not transfer ownership that was never taken (topic stays on publish, the
+caller's freePublish cleans it; a partially built message is freed).
+
+DONE: F14 step 5 — compile check and close out (user runs idf.py build)
+The user ran idf.py build — passed. F14 header closed. Compile-verified
+only; hardware-exercisable checks: coap.observe → cancel while a
+notification is in flight (the cancelled handle is freed after the observe
+task joined, no notification dereferences freed glue), telnet_start called
+again while a connection delivers input into the old callback (the old
+callback survives until the running invocation drops its hold), a websocket
+client killed with a hard disconnect followed by a broadcast (the dead fd is
+pruned, the slot becomes available to the next client), and an MQTT
+subscribe under PSRAM pressure (OOM is reported instead of a NULL qos list
+or a stalled pending write). No flaw-number tags in the touched source
+comments (per request for F11/F13; kept clean here from the start).
+
 
 TODO: Design flaw F15 — a timeout policy: no blocking primitive defaults to forever
 portMAX_DELAY while holding driver mutexes (lora, stepper); unbounded DNS/connect

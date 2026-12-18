@@ -46,10 +46,12 @@ void ws_server_destroy(ws_server_handle_t handle);
 
 /*
  * Send a text frame to the client identified by file-descriptor fd.
- * Safe to call from any task.
+ * Safe to call from any task. With dead_fd_prunes set, a failed send also
+ * removes the fd from the client table (a failed send means the peer is
+ * gone); leave it 0 for a plain fire-and-forget send.
  */
 int ws_server_send(ws_server_handle_t handle, int fd,
-                   const char *payload, size_t len);
+                   const char *payload, size_t len, uint8_t dead_fd_prunes);
 
 /* Broadcast to all currently connected WebSocket clients. */
 int ws_server_broadcast(ws_server_handle_t handle,
