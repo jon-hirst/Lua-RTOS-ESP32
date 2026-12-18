@@ -11,9 +11,11 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/queue.h"
 
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syslog.h>
 
 #include "websocket.h"
 
@@ -65,37 +67,156 @@ static int event_index(const char *ev) {
     return -1;
 }
 
+/* ======================================================= dispatch (F10) */
+
+/*
+ * Websocket Lua dispatcher: neither the esp_http_server task (the server
+ * callbacks run inside its URI handler — one slow handler would freeze
+ * every httpd socket, including WS handshakes) nor the client rx task
+ * (frames stop flowing during a handler) may run Lua. Both capture, copy
+ * and enqueue; this dedicated task runs every callback under the VM lock
+ * with the full Lua thread stack budget, the shape of the mqtt message
+ * dispatcher. A full queue drops the event.
+ */
+#define WS_DISPATCH_QUEUE_LEN 32
+
+typedef struct {
+    lua_callback_t *callback; // held for the dispatch
+    int is_message;           // 1: arg is payload copy; 0: arg is fd
+    int fd;
+    char *payload;            // message payload copy, NULL otherwise
+    size_t len;
+} ws_disp_item;
+
+static QueueHandle_t ws_dispq = NULL;
+static TaskHandle_t ws_disp_task = NULL;
+
+static void ws_dispatcher_task(void *pv) {
+    ws_disp_item *item;
+
+    (void)pv;
+
+    for (;;) {
+        if (xQueueReceive(ws_dispq, &item, portMAX_DELAY) != pdTRUE)
+            continue;
+        if (item == NULL)
+            continue;
+
+        // The whole entry — pushes, call — under the VM lock
+        luaS_callback_lock(item->callback);
+        lua_State *L = luaS_callback_state(item->callback);
+        if (item->is_message) {
+            lua_pushlstring(L, (item->payload && item->len) ? item->payload : "", item->len);
+        } else {
+            lua_pushinteger(L, item->fd);
+        }
+        luaS_callback_call(item->callback, 1);
+        luaS_callback_unlock(item->callback);
+
+        // The dispatch holds one interest in the callback: the owning
+        // userdata (server or client) may have been GC'd while queued
+        luaS_callback_destroy(item->callback);
+        free(item->payload);
+        free(item);
+    }
+}
+
+/*
+ * Capture-and-hold the callback, copy the payload (when a message) and
+ * enqueue for the dispatcher, creating the dispatcher lazily on the first
+ * event. Both caller contexts are tasks (the httpd task and the rx
+ * task), never ISRs. Returns 1 when enqueued (the dispatcher releases the
+ * hold and frees the copy), 0 when dropped (the hold is released here).
+ */
+static int ws_dispatch(lua_callback_t *cb, int is_message, int fd,
+                       const char *payload, size_t len) {
+    ws_disp_item *item;
+
+    if (!cb) {
+        return 0;
+    }
+
+    if (ws_disp_task == NULL) {
+        if (ws_dispq == NULL) {
+            ws_dispq = xQueueCreate(WS_DISPATCH_QUEUE_LEN, sizeof(ws_disp_item *));
+        }
+
+        if (ws_dispq != NULL) {
+            if (xTaskCreatePinnedToCore(
+                    ws_dispatcher_task, "ws_disp",
+                    CONFIG_LUA_RTOS_LUA_THREAD_STACK_SIZE, NULL,
+                    CONFIG_LUA_RTOS_LUA_THREAD_PRIORITY, &ws_disp_task,
+                    CONFIG_LUA_RTOS_LUA_THREAD_CPU) != pdPASS) {
+                ws_disp_task = NULL;
+            }
+        }
+
+        if (ws_disp_task == NULL) {
+            return 0;
+        }
+    }
+
+    item = (ws_disp_item *)malloc(sizeof(ws_disp_item));
+    if (!item) {
+        return 0;
+    }
+    memset(item, 0, sizeof(*item));
+
+    if (is_message && (len > 0)) {
+        item->payload = (char *)malloc(len);
+        if (!item->payload) {
+            free(item);
+            return 0;
+        }
+        memcpy(item->payload, payload, len);
+    }
+
+    item->callback = cb;
+    item->is_message = is_message;
+    item->fd = fd;
+    item->len = len;
+
+    luaS_callback_hold(cb);
+
+    // Never block the httpd task or the rx task
+    if (xQueueSend(ws_dispq, &item, 0) != pdTRUE) {
+        luaS_callback_destroy(cb);
+        free(item->payload);
+        free(item);
+        return 0;
+    }
+
+    return 1;
+}
+
 /* ======================================================= server callbacks */
 
 static void srv_on_open(void *handle, int fd, void *user_data) {
     lws_server_t *srv = (lws_server_t *)user_data;
     if (!srv->cbs[WS_CB_OPEN]) return;
-    luaS_callback_lock(srv->cbs[WS_CB_OPEN]);   /* whole entry under the VM lock */
-    lua_State *L = luaS_callback_state(srv->cbs[WS_CB_OPEN]);
-    lua_pushinteger(L, fd);
-    luaS_callback_call(srv->cbs[WS_CB_OPEN], 1);
-    luaS_callback_unlock(srv->cbs[WS_CB_OPEN]);
+
+    if (!ws_dispatch(srv->cbs[WS_CB_OPEN], 0, fd, NULL, 0)) {
+        syslog(LOG_ERR, "ws: dispatcher queue full or unavailable, open event dropped");
+    }
 }
 
 static void srv_on_message(void *handle, const char *payload, size_t len,
                             void *user_data) {
     lws_server_t *srv = (lws_server_t *)user_data;
     if (!srv->cbs[WS_CB_MESSAGE]) return;
-    luaS_callback_lock(srv->cbs[WS_CB_MESSAGE]);
-    lua_State *L = luaS_callback_state(srv->cbs[WS_CB_MESSAGE]);
-    lua_pushlstring(L, payload, len);
-    luaS_callback_call(srv->cbs[WS_CB_MESSAGE], 1);
-    luaS_callback_unlock(srv->cbs[WS_CB_MESSAGE]);
+
+    if (!ws_dispatch(srv->cbs[WS_CB_MESSAGE], 1, 0, payload, len)) {
+        syslog(LOG_ERR, "ws: dispatcher queue full or unavailable, message dropped");
+    }
 }
 
 static void srv_on_close(void *handle, int fd, void *user_data) {
     lws_server_t *srv = (lws_server_t *)user_data;
     if (!srv->cbs[WS_CB_CLOSE]) return;
-    luaS_callback_lock(srv->cbs[WS_CB_CLOSE]);
-    lua_State *L = luaS_callback_state(srv->cbs[WS_CB_CLOSE]);
-    lua_pushinteger(L, fd);
-    luaS_callback_call(srv->cbs[WS_CB_CLOSE], 1);
-    luaS_callback_unlock(srv->cbs[WS_CB_CLOSE]);
+
+    if (!ws_dispatch(srv->cbs[WS_CB_CLOSE], 0, fd, NULL, 0)) {
+        syslog(LOG_ERR, "ws: dispatcher queue full or unavailable, close event dropped");
+    }
 }
 
 /* ======================================================= server Lua API */
@@ -187,24 +308,29 @@ static int lws_server_gc(lua_State *L) {
 static void cli_on_open(void *handle, int fd, void *user_data) {
     lws_client_t *cli = (lws_client_t *)user_data;
     if (!cli->cbs[WS_CB_OPEN]) return;
-    luaS_callback_call(cli->cbs[WS_CB_OPEN], 0);
+
+    if (!ws_dispatch(cli->cbs[WS_CB_OPEN], 0, 0, NULL, 0)) {
+        syslog(LOG_ERR, "ws: dispatcher queue full or unavailable, open event dropped");
+    }
 }
 
 static void cli_on_message(void *handle, const char *payload, size_t len,
                             void *user_data) {
     lws_client_t *cli = (lws_client_t *)user_data;
     if (!cli->cbs[WS_CB_MESSAGE]) return;
-    luaS_callback_lock(cli->cbs[WS_CB_MESSAGE]);
-    lua_State *L = luaS_callback_state(cli->cbs[WS_CB_MESSAGE]);
-    lua_pushlstring(L, payload, len);
-    luaS_callback_call(cli->cbs[WS_CB_MESSAGE], 1);
-    luaS_callback_unlock(cli->cbs[WS_CB_MESSAGE]);
+
+    if (!ws_dispatch(cli->cbs[WS_CB_MESSAGE], 1, 0, payload, len)) {
+        syslog(LOG_ERR, "ws: dispatcher queue full or unavailable, message dropped");
+    }
 }
 
 static void cli_on_close(void *handle, int fd, void *user_data) {
     lws_client_t *cli = (lws_client_t *)user_data;
     if (!cli->cbs[WS_CB_CLOSE]) return;
-    luaS_callback_call(cli->cbs[WS_CB_CLOSE], 0);
+
+    if (!ws_dispatch(cli->cbs[WS_CB_CLOSE], 0, 0, NULL, 0)) {
+        syslog(LOG_ERR, "ws: dispatcher queue full or unavailable, close event dropped");
+    }
 }
 
 /* ======================================================= client Lua API */

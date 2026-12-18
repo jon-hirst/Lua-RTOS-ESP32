@@ -55,9 +55,12 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
 
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syslog.h>
 
 #include "coap.h"
 
@@ -78,6 +81,165 @@ DRIVER_REGISTER_BEGIN(COAP, coap, 0, NULL, NULL);
     DRIVER_REGISTER_ERROR(COAP, coap, NotEnoughMemory, "not enough memory",
                           LUA_COAP_ERR_NOT_ENOUGH_MEM);
 DRIVER_REGISTER_END(COAP, coap, 0, NULL, NULL);
+
+/* ======================================================= dispatch (F10) */
+
+/*
+ * CoAP Lua dispatcher: the method handlers run on the CoAP server task
+ * (I/O processing for every peer freezes behind one slow handler) and the
+ * observe callbacks run on the observe task, which has a 4 KB stack. Both
+ * contexts only capture, copy and enqueue; one dedicated task runs the Lua
+ * under the VM lock with the full thread stack budget (shape of the mqtt
+ * dispatcher).
+ *
+ * Method requests stay synchronous from the CoAP library's point of view:
+ * the handler enqueues a request item and waits, bounded, for the result
+ * to fill the response PDU. Items are owned by whoever claims them last —
+ * an atomic handoff, so a timed-out handler and a still-running dispatch
+ * cannot both free the item:
+ *   - dispatcher completes: exchange claims; if the handler has not timed
+ *     out, it owns the results and the cleanup (dispatcher only posts);
+ *     otherwise the dispatcher owns the cleanup.
+ *   - handler times out: exchange claims; if the dispatcher has not
+ *     completed (it has not claimed), the dispatcher owns the cleanup and
+ *     the handler answers 5.00 without touching the item again.
+ */
+#define COAP_DISPATCH_QUEUE_LEN      4
+#define COAP_DISPATCH_TIMEOUT_MS     5000
+
+typedef struct {
+    lua_callback_t *cb;        // held for the dispatch
+    int is_request;            // 1: method request (waits for a result)
+    // request payload copy
+    uint8_t *payload_copy;
+    size_t   payload_len;
+    uint16_t cf;
+    // observe notification payload copy
+    uint8_t  obs_code;
+    // request result (owned per the atomic handoff)
+    SemaphoreHandle_t done;
+    int claim;                 // atomic: 0 = unclaimed
+    int ok;                    // Lua produced a payload
+    uint8_t *result_payload;   // malloc'd; freed by the owner
+    size_t result_len;
+    uint16_t result_cf;
+    // observe notifications
+    uint8_t *obs_payload;
+    size_t obs_len;
+} coap_disp_item;
+
+static QueueHandle_t coap_dispq = NULL;
+static TaskHandle_t coap_disp_task = NULL;
+
+static void coap_dispatcher_task(void *pv) {
+    coap_disp_item *item;
+
+    (void)pv;
+
+    for (;;) {
+        if (xQueueReceive(coap_dispq, &item, portMAX_DELAY) != pdTRUE)
+            continue;
+        if (item == NULL)
+            continue;
+
+        // The whole entry — pushes, call, result reads — under the VM lock
+        luaS_callback_lock(item->cb);
+        lua_State *L = luaS_callback_state(item->cb);
+
+        if (item->is_request) {
+            if (item->payload_len > 0) {
+                lua_pushlstring(L, (const char *)item->payload_copy, item->payload_len);
+            } else {
+                lua_pushstring(L, "");
+            }
+            lua_pushinteger(L, item->cf);
+
+            int rc = luaS_callback_call_return(item->cb, 2, 2);
+            if (rc == LUA_OK) {
+                if (lua_type(L, -2) == LUA_TSTRING) {
+                    size_t rlen;
+                    const char *rpay = lua_tolstring(L, -2, &rlen);
+                    if (rlen > 0 && rlen < COAP_MAX_PDU_SIZE - 32) {
+                        item->result_payload = (uint8_t *)malloc(rlen);
+                        if (item->result_payload) {
+                            memcpy(item->result_payload, rpay, rlen);
+                            item->result_len = rlen;
+                            item->ok = 1;
+                        }
+                    }
+                }
+                uint16_t rcf = COAP_CT_TEXT_PLAIN;
+                if (lua_type(L, -1) == LUA_TNUMBER) rcf = (uint16_t)lua_tointeger(L, -1);
+                item->result_cf = rcf;
+
+                lua_pop(L, 2);
+            } else {
+                // The pcall leaves the error message on the thread stack
+                lua_pop(L, 1);
+            }
+
+            luaS_callback_unlock(item->cb);
+
+            // Complete: hand the results over if the handler is still
+            // waiting, else own the cleanup (including the held callback)
+            int prev = __atomic_exchange_n(&item->claim, 1, __ATOMIC_SEQ_CST);
+            if (prev == 0) {
+                xSemaphoreGive(item->done);  // handler reads + frees
+            } else {
+                // Handler timed out: it claimed, we clean up
+                if (item->result_payload) free(item->result_payload);
+                vSemaphoreDelete(item->done);
+                free(item->payload_copy);
+                luaS_callback_destroy(item->cb);
+                free(item);
+            }
+        } else {
+            // Observe notification: fire and forget
+            lua_pushlstring(L, (item->obs_payload && item->obs_len) ? (const char *)item->obs_payload : "", item->obs_len);
+            lua_pushinteger(L, item->obs_code);
+            luaS_callback_call(item->cb, 2);
+            luaS_callback_unlock(item->cb);
+
+            luaS_callback_destroy(item->cb);
+            free(item->obs_payload);
+            free(item);
+        }
+    }
+}
+
+/*
+ * Enqueue for the dispatcher, creating it lazily. Every caller is a task
+ * (CoAP server task or observe task), never an ISR. Returns 1 when
+ * enqueued (the dispatcher owns completion), 0 when dropped (callers
+ * clean up their own item).
+ */
+static int coap_dispatch_enqueue(coap_disp_item *item) {
+    if (coap_disp_task == NULL) {
+        if (coap_dispq == NULL) {
+            coap_dispq = xQueueCreate(COAP_DISPATCH_QUEUE_LEN, sizeof(coap_disp_item *));
+        }
+
+        if (coap_dispq != NULL) {
+            if (xTaskCreatePinnedToCore(
+                    coap_dispatcher_task, "coap_disp",
+                    CONFIG_LUA_RTOS_LUA_THREAD_STACK_SIZE, NULL,
+                    CONFIG_LUA_RTOS_LUA_THREAD_PRIORITY, &coap_disp_task,
+                    CONFIG_LUA_RTOS_LUA_THREAD_CPU) != pdPASS) {
+                coap_disp_task = NULL;
+            }
+        }
+
+        if (coap_disp_task == NULL) {
+            return 0;
+        }
+    }
+
+    if (xQueueSend(coap_dispq, &item, 0) != pdTRUE) {
+        return 0;
+    }
+
+    return 1;
+}
 
 /* ----------------------------------------------------------------- types */
 
@@ -146,22 +308,16 @@ static void coap_lua_method_handler(coap_context_t  *ctx,
     (void)ctx; (void)res; (void)session;
 
     lcoap_handler_t *h = (lcoap_handler_t *)user_data;
-    if (!h || !h->cb) return;
-
-    /* The whole entry — pushes, call, return reads — under the VM lock.
-     * No CoAP lock is held into Lua, so parking cannot deadlock here. */
-    luaS_callback_lock(h->cb);
-
-    lua_State *L = luaS_callback_state(h->cb);
-
-    /* Arg 1: payload string */
-    if (request->payload_len > 0) {
-        lua_pushlstring(L, (const char *)request->payload, request->payload_len);
-    } else {
-        lua_pushstring(L, "");
+    if (!h || !h->cb) {
+        response->code = COAP_RESPONSE_INTERNAL_ERR;
+        return;
     }
 
-    /* Arg 2: content format */
+    // Dispatch (F10): the CoAP server task only captures, copies and
+    // waits, bounded. The dispatcher runs the Lua and hands the result
+    // back; queue-full, OOM or timeout answers 5.00.
+    response->code = COAP_RESPONSE_INTERNAL_ERR;
+
     uint16_t cf = 0;
     const coap_opt_t *cf_opt = coap_find_option(request, COAP_OPT_CONTENT_FORMAT);
     if (cf_opt) {
@@ -169,39 +325,96 @@ static void coap_lua_method_handler(coap_context_t  *ctx,
         else if (cf_opt->length == 2)
             cf = ((uint16_t)cf_opt->value[0] << 8) | cf_opt->value[1];
     }
-    lua_pushinteger(L, cf);
 
-    if (luaS_callback_call_return(h->cb, 2, 2) != 0) {
-        response->code = COAP_RESPONSE_INTERNAL_ERR;
+    coap_disp_item *item = (coap_disp_item *)calloc(1, sizeof(coap_disp_item));
+    if (!item) {
         return;
     }
 
-    /* Return value 1: response payload (string or nil) */
-    if (lua_type(L, -2) == LUA_TSTRING) {
-        size_t      rlen;
-        const char *rpay = lua_tolstring(L, -2, &rlen);
-        /* Store payload in response wire buffer area */
-        if (rlen > 0 && rlen < COAP_MAX_PDU_SIZE - 32) {
+    item->cb = h->cb;
+    item->is_request = 1;
+    item->cf = cf;
+    item->claim = 0;
+
+    // Hold before the item becomes visible to the dispatcher: the handler
+    // table may re-register (destroying the callback) at any moment
+    luaS_callback_hold(item->cb);
+
+    if (request->payload_len > 0) {
+        item->payload_copy = (uint8_t *)malloc(request->payload_len);
+        if (!item->payload_copy) {
+            luaS_callback_destroy(item->cb);
+            free(item);
+            return;
+        }
+        memcpy(item->payload_copy, request->payload, request->payload_len);
+        item->payload_len = request->payload_len;
+    }
+
+    item->done = xSemaphoreCreateBinary();
+    if (!item->done) {
+        free(item->payload_copy);
+        luaS_callback_destroy(item->cb);
+        free(item);
+        return;
+    }
+
+    if (!coap_dispatch_enqueue(item)) {
+        vSemaphoreDelete(item->done);
+        free(item->payload_copy);
+        luaS_callback_destroy(item->cb);
+        free(item);
+        syslog(LOG_ERR, "coap: dispatcher queue full or unavailable, request answered 5.00");
+        return;
+    }
+
+    if (xSemaphoreTake(item->done, pdMS_TO_TICKS(COAP_DISPATCH_TIMEOUT_MS)) != pdTRUE) {
+        // Timed out and the dispatch may still be running: claim the item
+        int prev = __atomic_exchange_n(&item->claim, 1, __ATOMIC_SEQ_CST);
+
+        if (prev == 0) {
+            // The dispatcher has not completed: it owns the item now, and
+            // with it the cleanup and our held callback. Never touch the
+            // item again. Answer 5.00.
+            syslog(LOG_ERR, "coap: request handler timed out, answered 5.00");
+            return;
+        }
+
+        // The dispatcher completed just after our take expired: the item
+        // (and its results) are ours; clean up without using them
+        free(item->result_payload);
+        vSemaphoreDelete(item->done);
+        free(item->payload_copy);
+        luaS_callback_destroy(item->cb);
+        free(item);
+        syslog(LOG_ERR, "coap: request handler timed out, answered 5.00");
+        return;
+    }
+
+    // The dispatcher handed the results over: this side owns the item
+    if (item->ok && item->result_payload) {
+        if (item->result_len > 0 && item->result_len < COAP_MAX_PDU_SIZE - 32) {
             /* Use a static per-call buffer – safe because we send synchronously */
             static uint8_t resp_payload_buf[COAP_MAX_PDU_SIZE];
-            memcpy(resp_payload_buf, rpay, rlen);
-            coap_set_payload(response, resp_payload_buf, rlen);
+            memcpy(resp_payload_buf, item->result_payload, item->result_len);
+            coap_set_payload(response, resp_payload_buf, item->result_len);
 
-            /* Return value 2: response content format */
-            uint16_t rcf = COAP_CT_TEXT_PLAIN;
-            if (lua_type(L, -1) == LUA_TNUMBER) rcf = (uint16_t)lua_tointeger(L, -1);
-            if (rcf <= 255) {
-                uint8_t cf_byte = (uint8_t)rcf;
+            /* Return the handler's content-format option */
+            if (item->result_cf <= 255) {
+                uint8_t cf_byte = (uint8_t)item->result_cf;
                 coap_add_option(response, COAP_OPT_CONTENT_FORMAT, &cf_byte, 1);
             } else {
-                uint8_t cf_bytes[2] = { (uint8_t)(rcf >> 8), (uint8_t)(rcf & 0xFF) };
+                uint8_t cf_bytes[2] = { (uint8_t)(item->result_cf >> 8), (uint8_t)(item->result_cf & 0xFF) };
                 coap_add_option(response, COAP_OPT_CONTENT_FORMAT, cf_bytes, 2);
             }
         }
     }
-    lua_pop(L, 2);
 
-    luaS_callback_unlock(h->cb);
+    free(item->result_payload);
+    vSemaphoreDelete(item->done);
+    free(item->payload_copy);
+    luaS_callback_destroy(item->cb);
+    free(item);
 }
 
 /* --------------------------------------------------------- server FreeRTOS task */
@@ -388,14 +601,39 @@ static void observe_lua_cb(const uint8_t *payload, size_t len,
     lcoap_observe_t *lo = (lcoap_observe_t *)user_data;
     if (!lo || !lo->cb) return;
 
-    lua_State *L = luaS_callback_state(lo->cb);
-    if (len > 0) {
-        lua_pushlstring(L, (const char *)payload, len);
-    } else {
-        lua_pushstring(L, "");
+    // Dispatch (F10): the observe task only holds a 4 KB stack and drives
+    // the notification loop — it enqueues; the dispatcher runs the Lua.
+    coap_disp_item *item = (coap_disp_item *)calloc(1, sizeof(coap_disp_item));
+    if (!item) {
+        syslog(LOG_ERR, "coap: no memory to defer observe callback");
+        return;
     }
-    lua_pushinteger(L, code);
-    luaS_callback_call(lo->cb, 2);
+
+    item->cb = lo->cb;
+    item->is_request = 0;
+    item->obs_code = code;
+
+    if (len > 0) {
+        item->obs_payload = (uint8_t *)malloc(len);
+        if (!item->obs_payload) {
+            free(item);
+            syslog(LOG_ERR, "coap: no memory to defer observe callback");
+            return;
+        }
+        memcpy(item->obs_payload, payload, len);
+        item->obs_len = len;
+    }
+
+    // Hold before the item becomes visible to the dispatcher: the observe
+    // handle may be cancelled (destroying the callback) at any moment
+    luaS_callback_hold(item->cb);
+
+    if (!coap_dispatch_enqueue(item)) {
+        luaS_callback_destroy(item->cb);
+        free(item->obs_payload);
+        free(item);
+        syslog(LOG_ERR, "coap: dispatcher queue full or unavailable, observe notification dropped");
+    }
 }
 
 /* coap.observe(uri, callback [, timeout_ms]) → observe_handle */

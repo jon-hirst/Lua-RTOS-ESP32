@@ -345,6 +345,21 @@ waits on the VM lock while a Lua subscribe holds the VM lock and waits on
 `event.c` (queue + listener resumes in its own task, `event.c:295-327`) but is
 not a layer-wide rule.
 
+Fixed by PLAN.md F10 with the rule stated in F10 itself. Already conforming
+before it: the Paho message dispatcher (`msgArrived` copies, holds and
+enqueues; `mqtt_disp` runs the Lua), the lora rx dispatcher (LMIC `onEvent`
+sets event-group bits and defers the rx callback through `lora_rxq`), and
+event.c itself. Newly conformed by F10: the timer paths (`callback_hw_func`
+on the alarm task and `callback_sw_func` on the FreeRTOS timer daemon now
+capture-and-hold under the new `callbacks_mtx` and enqueue to one `tmr_disp`
+task), the websocket paths (all six httpd-task/rx-task callbacks enqueue to
+one `ws_disp` task, payload copied for messages, `cli_on_open`/`cli_on_close`
+no longer run Lua without a VM-lock bracket at all), and the CoAP paths (the
+method handler enqueues and waits bounded — 5 s — with an atomic claim
+handoff for item ownership, filling the response PDU from the dispatcher's
+result; `observe_lua_cb` is fire-and-forget through the same `coap_disp`
+task, off the 4 KB observe task).
+
 ## 11. Memory limits and failure reporting untethered from real constraints
 
 OOM during Lua stack/CallInfo growth is reported as "stack overflow"

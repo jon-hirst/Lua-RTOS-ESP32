@@ -4322,11 +4322,100 @@ retried to completion or SO_SNDTIMEO), an HTTPS handshake storm hitting
 SSL_new OOM (was a permanent server death; now one dropped connection),
 and a URL path with %-escapes (now decoded; malformed escape is 400).
 
-TODO: Design flaw F10 — no unbounded Lua execution inside library-critical contexts
+DONE: Design flaw F10 — no unbounded Lua execution inside library-critical contexts
 Paho receive thread runs subscriber Lua under mqttasync_mutex; LMIC event
 callbacks run during µs RX windows; timer daemon blocks in Lua; CoAP/WS tasks run
 Lua inline. Establish the event.c queue+resume-in-own-task pattern as the
 layer-wide rule (Flaw 10).
+
+The layer rule, stated once: no Lua may run on a foreign library thread, on a
+library-critical task, or on anything whose stack is not a full Lua thread
+stack. Code that receives an event on such a context only captures, copies and
+enqueues (holding the callback with luaS_callback_hold so a queued callback
+survives the source object being destroyed); a dedicated dispatcher task that
+belongs to the module runs the Lua under the VM lock with the full thread
+stack budget. The Paho message dispatcher (mqtt.c), the lora rx dispatcher and
+event.c's listener resume already conform; the timer daemon, the websocket
+httpd/rx callbacks and the CoAP server/observe paths still run Lua inline.
+
+Carried out across four steps: the timer alarm task and the FreeRTOS timer
+daemon enqueue to one tmr_disp task (registry under callbacks_mtx); all six
+websocket httpd/rx callbacks enqueue to one ws_disp task; the CoAP method
+handler enqueues and waits bounded (5 s, atomic claim handoff for item
+ownership) with the response filled from the dispatcher's result, and the
+observe callback is fire-and-forget through the same coap_disp task.
+Paho/LMIC already conformed and are documented as such. tmr.c gained
+#include <syslog.h> in the build fix. Flaw 10 section in
+notes/design-flaws.md updated.
+
+DONE: F10 step 1 — timer: hw alarm task and SW timer daemon enqueue, one dispatcher runs Lua (lua/modules/sys/tmr.c)
+Carried out. Both timer callback paths now only capture, hold and enqueue:
+callback_hw_func (running on the timer driver's single alarm task, the
+serialization point for all hardware timers) takes the callback from the
+registry under the new callbacks_mtx (luaS_callback_hold before release),
+callback_sw_func (running on the FreeRTOS timer daemon, whose xTimer*
+command queue used to starve behind every slow Lua callback) captures
+tmr->callback the same way; both then enqueue to one tmr dispatcher task
+("tmr_disp", created lazily on the first fire with
+CONFIG_LUA_RTOS_LUA_THREAD_STACK_SIZE/PRIORITY/CPU, full Lua thread stack
+budget, the shape of the mqtt dispatcher). Queue full or dispatch task
+unavailable drops the callback (message lost, counted on the log; same
+policy as the mqtt dispatcher) and releases the hold. The dispatcher runs
+each callback under the VM lock (luaS_callback_lock/unlock) and releases
+the hold after the call, so a timer destroyed while its callback is queued
+stays valid; the stdio set-up moved from the two foreign tasks into the
+dispatcher. The callbacks[] registry writes in ltmr_hw_attach and
+ltmr_detach run under the same mutex now, ordering the NULL with an alarm
+capture in flight; luaopen_tmr initializes it.
+
+DONE: F10 step 2 — websocket: httpd task and rx task enqueue, one dispatcher runs Lua (lua/modules/middleware/websocket.c)
+Carried out. All six callbacks (server open/message/close, client
+open/message/close) now only capture-and-hold, copy and enqueue; one ws
+dispatcher task ("ws_disp", created lazily on the first event with the
+thread stack config, the shape of the mqtt dispatcher) runs each callback
+under the VM lock: messages get their payload copied into the item before
+the httpd task or rx task frees its buffer, open/close get the fd integer.
+Queue full or task unavailable drops the event (logged); the dispatcher
+releases the hold after the call, so a callback whose server/client
+userdata was GC'd or closed while queued stays valid. cli_on_open and
+cli_on_close previously ran Lua with no VM-lock bracket at all — they are
+enqueue-only now by construction. Client-message payload copies bound by
+frame size (single malloc per queued message).
+
+DONE: F10 step 3 — coap: method handler and observe callbacks out of the CoAP paths (lua/modules/middleware/coap.c)
+Carried out. One coap dispatcher task ("coap_disp", lazy, full thread
+stack). coap_lua_method_handler (running on the CoAP server task, where
+I/O processing for every peer used to freeze behind one slow handler)
+captures the payload copy, content format and held callback into a request
+item, enqueues and waits — bounded, COAP_DISPATCH_TIMEOUT_MS = 5 s — and
+fills the response PDU from the dispatcher's result: payload copy + content
+format, exactly what the inline Lua produced before. Queue full, OOM or
+timeout answers 5.00 (INTERNAL_ERR). Item ownership is an atomic claim
+handoff: the dispatcher and the handler each exchange-claim the item, so a
+timed-out handler whose dispatch is still running and a dispatcher that
+completes just after a handler timeout can never double-free — one side
+owns the cleanup and, with it, the held callback (balanced: exactly one
+destroy per item). The observe path (observe_lua_cb, on the 4 KB observe
+task) is fire-and-forget through the same dispatcher: payload copy, held
+callback, queue-full drop. The dispatcher pops Lua-error messages off its
+thread stack, and its results are bounded by COAP_MAX_PDU_SIZE.
+
+DONE: F10 step 4 — compile check and close out
+The user ran idf.py build — passed after one fix (tmr.c needed
+#include <syslog.h> for the drop-message log lines; websocket.c and
+coap.c already had it). The Flaw 10 section in notes/design-flaws.md
+carries the rule and the fix summary. All four F10 steps closed.
+Compile-verified only; hardware-exercisable checks: a slow timer callback
+(previously froze every hardware timer on the alarm task and starved the
+timer daemon's xTimer command queue; now runs on tmr_disp while both
+foreign tasks stay free), a slow websocket server handler (previously
+froze every httpd socket including handshakes; now runs on ws_disp), a
+websocket client handler during a frame burst (frames keep flowing while
+the handler runs), a slow CoAP method handler (other peers keep being
+served; the frozen request answers 5.00 after the 5 s wait), a CoAP
+observe notification (no longer runs Lua on the 4 KB observe task), and
+dispatch under queue pressure (drops are logged, counters not corrupted,
+callbacks still freed exactly once via the holds).
 
 TODO: Design flaw F11 — real memory-limit reporting and tethered limits
 OOM during stack/CallInfo growth is reported as "stack overflow" (three

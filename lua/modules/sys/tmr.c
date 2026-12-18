@@ -51,6 +51,7 @@
 #include "freertos/task.h"
 #include "freertos/adds.h"
 #include "freertos/timers.h"
+#include "freertos/queue.h"
 
 #include "esp_attr.h"
 
@@ -59,9 +60,11 @@
 #include "modules.h"
 #include "error.h"
 #include "tmr.h"
+#include "mutex.h"
 
 #include <string.h>
 #include <unistd.h>
+#include <syslog.h>
 
 #include <sys/delay.h>
 #include <sys/twdt.h>
@@ -72,12 +75,35 @@
 typedef lua_callback_t *tmr_callback_t;
 
 static tmr_callback_t callbacks[CPU_LAST_TIMER + 1];
+
+/*
+ * The registry mutex: guards callbacks[] and the sw-timer callback capture
+ * against the tasks that read them (the timer driver's alarm task and the
+ * FreeRTOS timer daemon).
+ */
+static struct mtx callbacks_mtx;
+
+/*
+ * Timer Lua dispatcher (F10): neither the timer driver's alarm task (the
+ * single serialization point for all hardware timers) nor the FreeRTOS
+ * timer daemon (all xTimer* command processing) may run Lua. Both paths
+ * capture-and-hold the callback and enqueue; this dedicated task runs
+ * every callback under the VM lock with the full Lua thread stack budget,
+ * the same shape as the mqtt message dispatcher.
+ */
+#define TMR_DISPATCH_QUEUE_LEN 16
+
+typedef struct {
+    lua_callback_t *callback; // held for the dispatch
+} tmr_disp_item;
+
+static QueueHandle_t tmr_dispq = NULL;
+static TaskHandle_t tmr_disp_task = NULL;
+
+/* Standards streams for the callback's thread, set once */
 static uint8_t stdio;
 
-static void callback_hw_func(void *arg) {
-    int unit = (int)arg;
-
-    // Set standards streams
+static void tmr_dispatcher_set_stdio(void) {
     if (!stdio) {
         __getreent()->_stdin  = _GLOBAL_REENT->_stdin;
         __getreent()->_stdout = _GLOBAL_REENT->_stdout;
@@ -90,31 +116,129 @@ static void callback_hw_func(void *arg) {
 
         stdio = 1;
     }
+}
 
-    if (callbacks[unit]) {
-        luaS_callback_call(callbacks[unit], 0);
+static void tmr_dispatcher_task(void *pv) {
+    tmr_disp_item *item;
+
+    (void)pv;
+
+    for (;;) {
+        if (xQueueReceive(tmr_dispq, &item, portMAX_DELAY) != pdTRUE)
+            continue;
+        if (item == NULL)
+            continue;
+
+        tmr_dispatcher_set_stdio();
+
+        // The whole entry — call — under the VM lock
+        luaS_callback_lock(item->callback);
+        luaS_callback_call(item->callback, 0);
+        luaS_callback_unlock(item->callback);
+
+        // The dispatch holds one interest in the callback: the source
+        // object (timer userdata) may have been destroyed while queued
+        luaS_callback_destroy(item->callback);
+        free(item);
+    }
+}
+
+/*
+ * Enqueue the (already held) callback for the dispatcher, creating the
+ * dispatcher lazily on the first fire so module load does not create a
+ * task that may never be used. The first fire always happens from a task
+ * (alarm task or timer daemon), never from an ISR: the hardware timer
+ * path runs with deferred = 1. Returns 1 when enqueued (the dispatcher
+ * releases the hold), 0 when dropped (the caller releases the hold).
+ */
+static int tmr_dispatch_capture(lua_callback_t *cb) {
+    tmr_disp_item *item;
+
+    if (!cb) {
+        return 0;
+    }
+
+    if (tmr_disp_task == NULL) {
+        if (tmr_dispq == NULL) {
+            tmr_dispq = xQueueCreate(TMR_DISPATCH_QUEUE_LEN, sizeof(tmr_disp_item *));
+            if (tmr_dispq == NULL) {
+                return 0;
+            }
+        }
+
+        if (xTaskCreatePinnedToCore(
+                tmr_dispatcher_task, "tmr_disp",
+                CONFIG_LUA_RTOS_LUA_THREAD_STACK_SIZE, NULL,
+                CONFIG_LUA_RTOS_LUA_THREAD_PRIORITY, &tmr_disp_task,
+                CONFIG_LUA_RTOS_LUA_THREAD_CPU) != pdPASS) {
+            tmr_disp_task = NULL;
+            // The queue stays: callbacks drop until the dispatcher is
+            // created. Same policy as the mqtt dispatcher.
+            return 0;
+        }
+    }
+
+    item = (tmr_disp_item *)malloc(sizeof(tmr_disp_item));
+    if (!item) {
+        return 0;
+    }
+    item->callback = cb;
+
+    // Never block the caller: the timer daemon must stay free to process
+    // xTimer* commands, and the alarm task must stay free for the next
+    // alarm. A full queue drops the callback (message lost).
+    if (xQueueSend(tmr_dispq, &item, 0) != pdTRUE) {
+        free(item);
+        return 0;
+    }
+
+    return 1;
+}
+
+static void callback_hw_func(void *arg) {
+    int unit = (int)arg;
+    lua_callback_t *cb;
+
+    // Capture and hold the callback under the registry mutex: the driver's
+    // alarm task must not read callbacks[] while Lua mutates it
+    mtx_lock(&callbacks_mtx);
+    cb = callbacks[unit];
+    if (cb) {
+        luaS_callback_hold(cb);
+    }
+    mtx_unlock(&callbacks_mtx);
+
+    if (!cb) {
+        return;
+    }
+
+    if (!tmr_dispatch_capture(cb)) {
+        // The hold is ours now; the dispatcher will never see it
+        luaS_callback_destroy(cb);
+        syslog(LOG_ERR, "tmr: dispatcher queue full or unavailable, callback dropped");
     }
 }
 
 static void callback_sw_func(TimerHandle_t xTimer) {
     tmr_userdata *tmr = (tmr_userdata *)pvTimerGetTimerID(xTimer);
+    lua_callback_t *cb;
 
-    // Set standards streams
-    if (!stdio) {
-        __getreent()->_stdin  = _GLOBAL_REENT->_stdin;
-        __getreent()->_stdout = _GLOBAL_REENT->_stdout;
-        __getreent()->_stderr = _GLOBAL_REENT->_stderr;
+    (void)xTimer;
 
-        // Work-around newlib is not compiled with HAVE_BLKSIZE flag
-        setvbuf(_GLOBAL_REENT->_stdin , NULL, _IONBF, 0);
-        setvbuf(_GLOBAL_REENT->_stdout, NULL, _IONBF, 0);
-        setvbuf(_GLOBAL_REENT->_stderr, NULL, _IONBF, 0);
+    mtx_lock(&callbacks_mtx);
+    cb = tmr ? tmr->callback : NULL;
+    if (cb) {
+        luaS_callback_hold(cb);
+    }
+    mtx_unlock(&callbacks_mtx);
 
-        stdio = 1;
+    if (!cb) {
+        return;
     }
 
-    if (tmr->callback) {
-        luaS_callback_call(tmr->callback, 0);
+    if (!tmr_dispatch_capture(cb)) {
+        luaS_callback_destroy(cb);
+        syslog(LOG_ERR, "tmr: dispatcher queue full or unavailable, callback dropped");
     }
 }
 
@@ -246,11 +370,15 @@ static int ltmr_hw_attach( lua_State* L ) {
         return luaL_exception(L, TIMER_ERR_NOT_ENOUGH_MEMORY);
     }
 
+    mtx_lock(&callbacks_mtx);
     callbacks[id] = tmr->callback;
+    mtx_unlock(&callbacks_mtx);
 
     if ((error = tmr_setup(id, micros, callback_hw_func, 1))) {
         luaS_callback_destroy(tmr->callback);
+        mtx_lock(&callbacks_mtx);
         callbacks[id] = NULL;
+        mtx_unlock(&callbacks_mtx);
         tmr->callback = NULL;
 
         return luaL_driver_error(L, error);
@@ -342,7 +470,13 @@ static int ltmr_detach (lua_State *L) {
 
     if (tmr->type == TmrHW) {
         tmr_ll_unsetup(tmr->unit);
+
+        // The alarm task could be capturing this callback right now: the
+        // mutex orders the NULL with the capture. The callback itself is
+        // destroyed below — a capture in flight held a reference
+        mtx_lock(&callbacks_mtx);
         callbacks[tmr->unit] = NULL;
+        mtx_unlock(&callbacks_mtx);
     } else if (tmr->type == TmrSW) {
         xTimerStop(tmr->h, portMAX_DELAY);
         xTimerDelete(tmr->h, portMAX_DELAY);
@@ -392,6 +526,7 @@ static const LUA_REG_TYPE tmr_map[] = {
 
 LUALIB_API int luaopen_tmr( lua_State *L ) {
     memset(callbacks, 0, sizeof(callbacks));
+    mtx_init(&callbacks_mtx, NULL, NULL, 0);
 
     luaL_newmetarotable(L,"tmr.timer", (void *)tmr_timer_map);
     return 0;
