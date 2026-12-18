@@ -188,8 +188,29 @@ void gdisplay_ll_addr_window(uint8_t write, int x0, int y0, int x1, int y1) {
 	gdisplay_caps_t *caps = gdisplay_ll_get_caps();
 	uint32_t wd;
 
-	if ((x0 >= caps->width) || (y0 >= caps->height) || (x1 >= caps->width) || (y1 >= caps->height)) {
-		return;
+	// (Lua-RTOS) See the silent-failure note in notes/design-flaws.md:
+	// the whole draw used to be silently dropped when any coordinate fell
+	// outside the window; clip the rectangle instead (the window the
+	// hardware then addresses is the intersection).
+	if (x1 < x0) { int tmp = x0; x0 = x1; x1 = tmp; }
+	if (y1 < y0) { int tmp = y0; y0 = y1; y1 = tmp; }
+
+	if ((x0 < 0) || (y0 < 0) || (x0 >= caps->width) || (y0 >= caps->height)) {
+		if (x0 < 0) x0 = 0;
+		if (y0 < 0) y0 = 0;
+		if (x0 >= caps->width) x0 = caps->width - 1;
+		if (y0 >= caps->height) y0 = caps->height - 1;
+	}
+
+	if ((x1 < 0) || (y1 < 0) || (x1 >= caps->width) || (y1 >= caps->height)) {
+		if (x1 < 0) x1 = 0;
+		if (y1 < 0) y1 = 0;
+		if (x1 >= caps->width) x1 = caps->width - 1;
+		if (y1 >= caps->height) y1 = caps->height - 1;
+	}
+
+	if ((x1 < x0) || (y1 < y0)) {
+		return;  // empty after clipping
 	}
 
 	x0 += caps->xstart;

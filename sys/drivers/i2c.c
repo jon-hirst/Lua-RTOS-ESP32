@@ -79,6 +79,7 @@ DRIVER_REGISTER_BEGIN(I2C,i2c,CONFIG_LUA_RTOS_USE_HARDWARE_LOCKS * ((CPU_LAST_I2
     DRIVER_REGISTER_ERROR(I2C, i2c, PinNowAllowed, "pin not allowed", I2C_ERR_PIN_NOT_ALLOWED);
     DRIVER_REGISTER_ERROR(I2C, i2c, CannotChangePinMap, "cannot change pin map once the I2C unit has an attached device", I2C_ERR_CANNOT_CHANGE_PINMAP);
     DRIVER_REGISTER_ERROR(I2C, i2c, NoMoreDevicesAllowed, "no more devices allowed", I2C_ERR_NO_MORE_DEVICES_ALLOWED);
+    DRIVER_REGISTER_ERROR(I2C, i2c, NotSupported, "not supported", I2C_ERR_NOT_SUPPORTED);
 DRIVER_REGISTER_END(I2C,i2c,CONFIG_LUA_RTOS_USE_HARDWARE_LOCKS * ((CPU_LAST_I2C + 1) * I2C_BUS_DEVICES),i2c_init,NULL);
 
 // i2c info needed by driver
@@ -283,7 +284,13 @@ driver_error_t *i2c_flush(int deviceid, int *transaction, int new_transaction) {
     }
 #endif
 
-    return NULL;
+    /* (Lua-RTOS) See the silent-failure note in notes/design-flaws.md:
+       the transactional command queue is disabled (the legacy i2c API
+       is gone; the live surface is the buffer-based i2c_read and
+       i2c_write). Returning success while doing nothing hid this from
+       every caller. */
+    return driver_error(I2C_DRIVER, I2C_ERR_NOT_SUPPORTED,
+            "disabled transactional API, use i2c_write/i2c_read");
 }
 
 driver_error_t *i2c_pin_map(int unit, int sda, int scl) {
@@ -516,7 +523,13 @@ driver_error_t *i2c_setspeed(int deviceid, int speed) {
 
     i2c_unlock(unit);
 #endif
-    return NULL;
+    /* (Lua-RTOS) See the silent-failure note in notes/design-flaws.md:
+       the transactional command queue is disabled (the legacy i2c API
+       is gone; the live surface is the buffer-based i2c_read and
+       i2c_write). Returning success while doing nothing hid this from
+       every caller. */
+    return driver_error(I2C_DRIVER, I2C_ERR_NOT_SUPPORTED,
+            "disabled transactional API, use i2c_write/i2c_read");
 }
 
 driver_error_t *i2c_start(int deviceid, int *transaction) {
@@ -553,7 +566,13 @@ driver_error_t *i2c_start(int deviceid, int *transaction) {
     i2c_unlock(unit);
 #endif
 
-    return NULL;
+    /* (Lua-RTOS) See the silent-failure note in notes/design-flaws.md:
+       the transactional command queue is disabled (the legacy i2c API
+       is gone; the live surface is the buffer-based i2c_read and
+       i2c_write). Returning success while doing nothing hid this from
+       every caller. */
+    return driver_error(I2C_DRIVER, I2C_ERR_NOT_SUPPORTED,
+            "disabled transactional API, use i2c_write/i2c_read");
 }
 
 driver_error_t *i2c_stop(int deviceid, int *transaction) {
@@ -600,7 +619,13 @@ driver_error_t *i2c_stop(int deviceid, int *transaction) {
     i2c_unlock(unit);
 #endif
 
-    return NULL;
+    /* (Lua-RTOS) See the silent-failure note in notes/design-flaws.md:
+       the transactional command queue is disabled (the legacy i2c API
+       is gone; the live surface is the buffer-based i2c_read and
+       i2c_write). Returning success while doing nothing hid this from
+       every caller. */
+    return driver_error(I2C_DRIVER, I2C_ERR_NOT_SUPPORTED,
+            "disabled transactional API, use i2c_write/i2c_read");
 }
 
 driver_error_t *i2c_write_address(int deviceid, int *transaction, char address,
@@ -640,7 +665,13 @@ driver_error_t *i2c_write_address(int deviceid, int *transaction, char address,
     i2c_unlock(unit);
 #endif
 
-    return NULL;
+    /* (Lua-RTOS) See the silent-failure note in notes/design-flaws.md:
+       the transactional command queue is disabled (the legacy i2c API
+       is gone; the live surface is the buffer-based i2c_read and
+       i2c_write). Returning success while doing nothing hid this from
+       every caller. */
+    return driver_error(I2C_DRIVER, I2C_ERR_NOT_SUPPORTED,
+            "disabled transactional API, use i2c_write/i2c_read");
 }
 /*
 driver_error_t *i2c_write(int deviceid, int *transaction, char *data, int len) {

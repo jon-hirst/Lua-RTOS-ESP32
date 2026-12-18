@@ -161,8 +161,20 @@ int tmr_ll_setup(uint8_t unit, uint32_t micros, void(*callback)(void *), uint8_t
 	}
 
 	if (tmr->timer[unit].setup) {
-		tmr_unlock();
-		return 0;
+		// (Lua-RTOS) See the silent-failure note in notes/design-flaws.md:
+		// re-attaching a live timer (new period, new callback) used to
+		// return success doing nothing, so the change silently never
+		// applied. Tear the unit down and let the code below re-create it
+		// with the new period and callback (the deferred dispatch instance
+		// is reused).
+		tmr->timer[unit].callback = NULL;
+		tmr->timer[unit].deferred = 0;
+
+		tmr_ll_stop(unit);
+		gptimer_disable(tmr->timer[unit].hdnl);
+		gptimer_del_timer(tmr->timer[unit].hdnl);
+		tmr->timer[unit].hdnl = NULL;
+		tmr->timer[unit].setup = 0;
 	}
 
 	// For deferred callbacks a dispatch instance is needed (isr_work.h):

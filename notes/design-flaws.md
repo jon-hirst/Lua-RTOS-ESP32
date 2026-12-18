@@ -869,6 +869,33 @@ is future work, not needed at the observed lookup costs.
   auto-assign writes `pwm[unit][-1]` and returns success when all channels are
   taken (`pwm.c:228-255`).
 
+**Fixed (F22, PLAN.md):** the rule, stated once: no driver API returns
+success while doing nothing — a dead service refuses loudly, a silent no-op
+becomes real behaviour, and validation runs in the right direction.
+
+- I2C: the five `#if 0`-gutted transactional APIs (flush/setspeed/start/
+  stop/write_address) return I2C_ERR_NOT_SUPPORTED instead of NULL; the one
+  live caller (ht16k33) migrated to the working buffer-based `i2c_write`.
+  Two live bugs fixed during the migration: ht16k33 attached with device
+  address 0 and resolved its default address only after attach (even the
+  live path would have transmitted to address 0), and its data writes
+  carried a dead transaction handoff.
+- SPI: `spi_device_t` records the speed (setup + set_speed) and
+  `spi_get_speed` answers from it (the old `spi_ll_get_speed` was
+  commented-out dead code).
+- Timer: re-attaching a live timer tears it down and re-creates it with the
+  new period and callback (the old already-setup path returned success
+  doing nothing).
+- RMT: `setup_rx`/`setup_tx` pin-capability checks un-inverted (capture =
+  input-capable, transmit = output-capable); `unsetup_tx/rx` syslog loudly
+  when the backend leaves a channel configured.
+- PWM: auto-assign returns "no free PWM channel" instead of writing
+  `pwm[unit][-1]` and reporting success.
+- Display: the shared `gdisplay_ll_addr_window` clips the rectangle
+  (normalising swapped bounds) instead of silently dropping the whole draw.
+- Corrections: `can_setup`'s unknown-speed default was fixed as part of F19
+  (syslog + explicit fallback to 25 kbit/s).
+
 ## 23. Per-call state held in file statics with no owner
 
 - `gdisplay/image/bmp.c:91` `static uint8_t *palette`, freed-not-nulled on two

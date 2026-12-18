@@ -124,6 +124,9 @@ typedef struct {
     uint8_t mode;
     uint8_t dma;
     uint8_t flags;
+    uint32_t speed;  // (Lua-RTOS) recorded at setup and set_speed, so
+                     // spi_get_speed can answer (see the silent-failure
+                     // note in notes/design-flaws.md)
     uint32_t regs[14];
     spi_device_handle_t h;
 } spi_device_t;

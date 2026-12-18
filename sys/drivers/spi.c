@@ -707,6 +707,7 @@ int spi_ll_setup(uint8_t unit, uint8_t master, int8_t cs, uint8_t mode, uint32_t
     spi_bus[spi_idx(unit)].device[device].mode = mode;
     spi_bus[spi_idx(unit)].device[device].dma = !(flags & SPI_FLAG_NO_DMA);
     spi_bus[spi_idx(unit)].device[device].flags = flags;
+    spi_bus[spi_idx(unit)].device[device].speed = speed;
     spi_bus[spi_idx(unit)].device[device].setup = 1;
 
     spi_ll_save_registers(unit, device);
@@ -718,11 +719,15 @@ int spi_ll_setup(uint8_t unit, uint8_t master, int8_t cs, uint8_t mode, uint32_t
     return 0;
 }
 
+// (Lua-RTOS) See the silent-failure note in notes/design-flaws.md: this
+// was commented-out dead code and spi_get_speed returned without ever
+// writing *speed; the speed is recorded on the device at setup and at
+// every set_speed. Caller holds the bus mutex (spi_get_speed).
 void spi_ll_get_speed(int deviceid, uint32_t *speed) {
-    //int unit = (deviceid & 0xff00) >> 8;
-    //int device = (deviceid & 0x00ff);
+    int unit = (deviceid & 0xff00) >> 8;
+    int device = (deviceid & 0x00ff);
 
-    //*speed = spi_bus[spi_idx(unit)].device[device].speed;
+    *speed = spi_bus[spi_idx(unit)].device[device].speed;
 }
 
 void spi_ll_set_speed(int deviceid, uint32_t speed) {
@@ -735,6 +740,8 @@ void spi_ll_set_speed(int deviceid, uint32_t speed) {
     }
 
     spi_bus[spi_idx(unit)].last_device = -1;
+
+    spi_bus[spi_idx(unit)].device[device].speed = speed;
 
     if (!spi_bus[spi_idx(unit)].device[device].dma) {
     	uint32_t reg = spi_hal_master_cal_clock(APB_CLK_FREQ, speed, 128);

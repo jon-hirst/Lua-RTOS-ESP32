@@ -93,6 +93,7 @@ typedef struct i2c {
 #define I2C_ERR_TIMEOUT                  (DRIVER_EXCEPTION_BASE(I2C_DRIVER_ID) |  7)
 #define I2C_ERR_PIN_NOT_ALLOWED          (DRIVER_EXCEPTION_BASE(I2C_DRIVER_ID) |  8)
 #define I2C_ERR_CANNOT_CHANGE_PINMAP     (DRIVER_EXCEPTION_BASE(I2C_DRIVER_ID) |  10)
+#define I2C_ERR_NOT_SUPPORTED            (DRIVER_EXCEPTION_BASE(I2C_DRIVER_ID) |  12)
 #define I2C_ERR_NO_MORE_DEVICES_ALLOWED  (DRIVER_EXCEPTION_BASE(I2C_DRIVER_ID) |  11)
 extern const int i2c_errors;
 extern const int i2c_error_map;

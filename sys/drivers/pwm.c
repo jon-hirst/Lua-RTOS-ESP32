@@ -235,6 +235,14 @@ driver_error_t *pwm_setup(int8_t unit, int8_t channel, int8_t pin, int32_t freq,
 				break;
 			}
 		}
+
+		if (channel == -1) {
+			// (Lua-RTOS) See the silent-failure note in
+			// notes/design-flaws.md: the old code fell through with
+			// channel == -1, wrote pwm[unit][-1], and reported success
+			// when every channel was taken
+			return driver_error(PWM_DRIVER, PWM_ERR_CANT_INIT, "no free PWM channel");
+		}
 	}
 
 	if (achannel) {

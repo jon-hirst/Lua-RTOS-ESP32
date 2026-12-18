@@ -333,8 +333,11 @@ static driver_error_t *rmt_check(esp_err_t err) {
 }
 
 driver_error_t *rmt_setup_rx(int pin, rmt_pulse_range_t range, rmt_filter_ticks_thresh_t filter_ticks, rmt_idle_threshold_t idle_threshold, int *deviceid) {
-    // Sanity checks
-    if (!(GPIO_ALL_OUT & (GPIO_BIT_MASK << pin))) {
+    // Sanity checks: a capture pin must be input-capable (the old check
+    // demanded the OUTPUT mask here and the INPUT mask in setup_tx —
+    // exactly inverted, see the silent-failure note in
+    // notes/design-flaws.md)
+    if (!(GPIO_ALL_IN & (GPIO_BIT_MASK << pin))) {
         return driver_error(RMT_DRIVER, RMT_ERR_INVALID_PIN, NULL);
     }
 
@@ -495,8 +498,9 @@ fail_queue:
 }
 
 driver_error_t *rmt_setup_tx(int pin, rmt_pulse_range_t range, rmt_idle_level idle_level, int *deviceid) {
-    // Sanity checks
-    if (!(GPIO_ALL_IN & (GPIO_BIT_MASK << pin))) {
+    // Sanity checks: a transmit pin must be output-capable (the masks in
+    // setup_rx/setup_tx were inverted)
+    if (!(GPIO_ALL_OUT & (GPIO_BIT_MASK << pin))) {
         return driver_error(RMT_DRIVER, RMT_ERR_INVALID_PIN, NULL);
     }
 
@@ -865,7 +869,14 @@ void rmt_unsetup_tx(int deviceid) {
     mtx_lock(&mtx);
 
     // Unsetup TX part
-	rmt_internal_unsetup_tx(deviceid);
+    rmt_internal_unsetup_tx(deviceid);
+
+    // (Lua-RTOS) See the silent-failure note in notes/design-flaws.md:
+    // void returns used to swallow backend failures; a channel still
+    // configured after the teardown means the backend failed — report it
+    if (devices[(uint8_t)deviceid].tx_config) {
+        syslog(LOG_ERR, "rmt: unsetup_tx of device %d left the channel configured", deviceid);
+    }
 
 	// Unsetup device
 	rmt_internal_unsetup(deviceid);
@@ -878,6 +889,13 @@ void rmt_unsetup_rx(int deviceid) {
 
     // Unsetup RX part
 	rmt_internal_unsetup_rx(deviceid);
+
+	// (Lua-RTOS) See the silent-failure note in notes/design-flaws.md:
+	// void returns used to swallow backend failures; a channel still
+	// configured after the teardown means the backend failed — report it
+	if (devices[(uint8_t)deviceid].rx_config) {
+		syslog(LOG_ERR, "rmt: unsetup_rx of device %d left the channel configured", deviceid);
+	}
 
 	// Unsetup device
 	rmt_internal_unsetup(deviceid);

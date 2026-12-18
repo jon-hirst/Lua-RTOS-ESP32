@@ -5455,11 +5455,97 @@ after the backends (path translation intact through the restructured
 checks).
 
 
-TODO: Design flaw F22 — no silent-failure or dead-stub APIs at the driver surface
+DONE: Design flaw F22 — no silent-failure or dead-stub APIs at the driver surface
 i2c_flush/setspeed/start/stop/write_address are #if 0-gutted but return success;
 spi_get_speed echoes its argument; timer re-setup silently no-ops; can_setup
 default accepts any speed as 25 kbit/s; addr_window silently returns;
 pwm auto-assign writes pwm[unit][-1] (Flaw 22).
+
+The rule, stated once in notes/design-flaws.md Flaw 22: no driver API
+returns success while doing nothing — a dead service refuses loudly, a
+silent no-op becomes real behaviour, and validation runs in the right
+direction.
+
+Carried out across four steps: the new I2C_ERR_NOT_SUPPORTED for the five
+#if 0-gutted i2c transactional APIs, with ht16k33 (the one live caller)
+migrated to the working buffer-based i2c_write and two of its own live bugs
+fixed (attach with address 0 before resolving the real address; the dead
+transaction handoff) (step 1); the SPI speed recorded on the device so
+spi_get_speed answers for real, and timer re-attach tearing down and
+re-creating instead of silently no-op'ing (step 2); RMT's inverted
+setup_rx/setup_tx pin-capability checks un-inverted, PWM auto-assign
+refusing when out of channels instead of writing pwm[unit][-1], unsetup
+backends reporting loudly, and the shared addr window clipping instead of
+dropping (step 3); the compile check — its first pass caught the broken
+i2c.c edit (deleted #endif lines), fixed by reverting and re-applying
+function-by-function with the preprocessing structure preserved, and the
+second build passing with the header closed (step 4). No flaw-number tags
+in the touched source comments.
+
+Note (checked against the current code, 2026-12-18): corrections — the
+can_setup default got its syslog-then-fallback in the F19 work; the
+addr_window silent return now lives in one shared function (F19's
+gdisplay_ll_addr_window); and the five #if 0 i2c APIs have a live caller
+(ht16k33 still drives its display through the dead transactional start/
+write_address/write/stop pattern) — the Lua i2c surface was already
+migrated to the buffer-based i2c_read/i2c_write by prior passes.
+
+DONE: F22 step 1 — the rule and the I2C dead transaction path (sys/drivers/i2c.c, sys/drivers/ht16k33.c, sys/drivers/i2c.h)
+Carried out. New I2C_ERR_NOT_SUPPORTED (bit 12, registered); the five
+#if 0-gutted APIs (flush/setspeed/start/stop/write_address) return it with
+a message pointing at the live i2c_write/i2c_read surface instead of bare
+NULL. ht16k33 — the one live caller — migrated its four
+start/write_address/write/stop transaction sites to the buffer-based
+i2c_write (the working path queues the same device address from the
+deviceid's configuration, minus the dead command queue). Two live bugs
+found during the migration: ht16k33 attached with device address 0 and
+picked its default address AFTER attach (even the live write path would
+have transmitted to address 0) — the address is now resolved before
+i2c_attach; and its data writes carried a redundant transaction handoff
+that silently no-op'd.
+
+DONE: F22 step 2 — spi_get_speed and timer re-setup for real (sys/drivers/spi.{c,h}, sys/drivers/timer.c)
+Carried out. spi_device_t gains a speed field recorded at spi_ll_setup and
+at spi_ll_set_speed; spi_ll_get_speed (previously commented-out dead code)
+answers from it, so spi_get_speed returns the real recorded speed instead
+of leaving the argument untouched. tmr_ll_setup's already-setup path tears
+the unit down (stop, disable, delete) and re-creates it, so re-attaching a
+live timer with a new period applies instead of silently no-op'ing (the
+deferred dispatch instance is reused).
+
+DONE: F22 step 3 — RMT pin masks, PWM auto-assign, unsetup errors, addr_window clipping (sys/drivers/rmt.c, sys/drivers/pwm.c, gdisplay)
+Carried out. RMT setup_rx/setup_tx pin validation un-inverted (capture now
+demands the input-capable mask, transmit the output-capable one).
+pwm_setup's auto-assign returns a real error ("no free PWM channel")
+instead of writing pwm[unit][-1] and reporting success when every channel
+is taken. rmt_unsetup_tx/rx check the teardown's result and syslog loudly
+when the backend leaves a channel configured. The shared
+gdisplay_ll_addr_window clips the requested rectangle against the display
+(bounds normalised, empty-after-clipping drops) instead of silently
+dropping the whole draw whenever any coordinate was out of window. The
+can_setup default was already fixed (syslog-then-fallback, F19) —
+correction on record.
+
+DONE: F22 step 4 — compile check and close out
+The user ran idf.py build — the first pass failed on i2c.c: the initial
+mechanical edit that installed the five stub refusals had deleted each
+stub's #endif line along with the return NULL it wrapped, leaving all six
+#if 0 blocks unterminated (and one insertion nested inside an if, tripping
+-Werror=comment). The file was reverted to HEAD (its session diff was only
+the broken edit) and the refusals re-applied function-by-function with
+every #if 0/#endif pair preserved; one duplicate I2C_ERR_NOT_SUPPORTED
+define (| 13, next to the kept | 12) was removed from i2c.h; second build
+passed. F22 header closed. Compile-verified only; hardware-exercisable
+checks: an HT16K33 display (writes now actually reach the chip at the
+configured address instead of disappearing into the disabled transaction
+API), i2c.getspeed via the new spi_get_speed (real speed reported),
+tmr.hw attach of an attached timer with a new period (now applies),
+an RMT capture on an output-only pin and an RMT transmit on an input-only
+pin (both now rejected with the right error), pwm.setup after all channels
+are taken (reports "no free PWM channel" instead of corrupting), a draw
+with out-of-window coordinates (clipped, not dropped), and a display stop
+leaving a channel configured (syslog).
+
 
 TODO: Design flaw F23 — no per-call state in file statics without an owner
 bmp.c static palette double-frees; tone_dac re-setup frees the handle Lua still

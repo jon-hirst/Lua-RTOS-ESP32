@@ -127,7 +127,6 @@ static const uint16_t map[60] = {
 driver_error_t *ht16k33_write_digit(struct sdisplay *device, uint8_t pos, uint8_t d) {
 	driver_error_t *error;
 
-	int transaction = I2C_TRANSACTION_INITIALIZER;
 	uint16_t seg_data;
 	uint8_t buff[3];
 
@@ -141,10 +140,11 @@ driver_error_t *ht16k33_write_digit(struct sdisplay *device, uint8_t pos, uint8_
 	buff[1] = seg_data & 0xff;
 	buff[2] = seg_data >> 8;
 
-	error = i2c_start(device->config.i2c.device, &transaction);if (error) return error;
-	error = i2c_write_address(device->config.i2c.device, &transaction, device->config.i2c.address, 0);if (error) return error;
-	error = i2c_write(device->config.i2c.device, &transaction, (char *)&buff, 3);if (error) return error;
-	error = i2c_stop(device->config.i2c.device, &transaction);if (error) return error;
+	// (Lua-RTOS) See the silent-failure note in notes/design-flaws.md: the
+	// transactional start/address/write/stop pattern went through disabled
+	// APIs; the buffer-based i2c_write (device address comes from the
+	// deviceid's configuration) is the live write path.
+	error = i2c_write(device->config.i2c.device, buff, 3);if (error) return error;
 
 	return NULL;
 }
@@ -156,26 +156,25 @@ driver_error_t *ht16k33_write_digit(struct sdisplay *device, uint8_t pos, uint8_
 driver_error_t *ht16k33_setup(struct sdisplay *device) {
 	driver_error_t *error;
 
-	// Attach to I2C bus
-	if ((error = i2c_attach(1, I2C_MASTER, 400000, 0, 0, &device->config.i2c.device))) {
-		return error;
-	}
-
-	// Set default address id not provided
+	// Set default address if not provided BEFORE attaching: the device
+	// handle is created with that address (i2c_attach's addr argument);
+	// the old order attached with 0 and then picked the real one, so even
+	// the live write path would have transmitted to address 0
 	if (device->config.i2c.address == 0) {
 		device->config.i2c.address = HT16K33_ADDR;
 	}
 
-	int transaction = I2C_TRANSACTION_INITIALIZER;
+	// Attach to I2C bus
+	if ((error = i2c_attach(1, I2C_MASTER, 400000, 0, device->config.i2c.address, &device->config.i2c.device))) {
+		return error;
+	}
+
 	uint8_t buff[1];
 
 	buff[0] = 0x21;
 
 	// turn on oscillator
-	error = i2c_start(device->config.i2c.device, &transaction);if (error) return error;
-	error = i2c_write_address(device->config.i2c.device, &transaction, device->config.i2c.address, 0);if (error) return error;
-	error = i2c_write(device->config.i2c.device, &transaction, (char *)&buff, 1);if (error) return error;
-	error = i2c_stop(device->config.i2c.device, &transaction);if (error) return error;
+	error = i2c_write(device->config.i2c.device, buff, 1);if (error) return error;
 
 	// Default brightness
 	error = ht16k33_brightness(device, 1);if (error) return error;
@@ -189,7 +188,6 @@ driver_error_t *ht16k33_setup(struct sdisplay *device) {
 }
 
 driver_error_t *ht16k33_clear(struct sdisplay *device) {
-	int transaction = I2C_TRANSACTION_INITIALIZER;
 	driver_error_t *error;
 
 	// Clear
@@ -200,10 +198,7 @@ driver_error_t *ht16k33_clear(struct sdisplay *device) {
 
 	buff[0] = HT16K33_BLINK_CMD | HT16K33_BLINK_DISPLAYON | (HT16K33_BLINK_OFF << 1);
 
-	error = i2c_start(device->config.i2c.device, &transaction);if (error) return error;
-	error = i2c_write_address(device->config.i2c.device, &transaction, device->config.i2c.address, 0);if (error) return error;
-	error = i2c_write(device->config.i2c.device, &transaction, (char *)&buff, 1);if (error) return error;
-	error = i2c_stop(device->config.i2c.device, &transaction);if (error) return error;
+	error = i2c_write(device->config.i2c.device, buff, 1);if (error) return error;
 
 	return error;
 }
@@ -240,16 +235,12 @@ driver_error_t *ht16k33_brightness(struct sdisplay *device, uint8_t brightness) 
 
 	device->brightness = brightness;
 
-	int transaction = I2C_TRANSACTION_INITIALIZER;
 	uint8_t buff[1];
 
 	buff[0] = HT16K33_CMD_BRIGHTNESS | brightness;
 
 	// turn on oscillator
-	error = i2c_start(device->config.i2c.device, &transaction);if (error) return error;
-	error = i2c_write_address(device->config.i2c.device, &transaction, device->config.i2c.address, 0);if (error) return error;
-	error = i2c_write(device->config.i2c.device, &transaction, (char *)&buff, 1);if (error) return error;
-	error = i2c_stop(device->config.i2c.device, &transaction);if (error) return error;
+	error = i2c_write(device->config.i2c.device, buff, 1);if (error) return error;
 
 	return NULL;
 }
