@@ -509,8 +509,33 @@ void replace(struct editor *ed, int pos, int len, unsigned char *buf, int bufsiz
       undo->undobuf[0] = get(ed, pos);
       undo->erased++;
     } else {
-      // Create new undo buffer
+      // Create new undo buffer. (Lua-RTOS) See the per-call-state note in
+      // notes/design-flaws.md: the node and its payloads are checked —
+      // the old code linked NULL nodes into the undo list and copied to
+      // NULL payloads.
       undo = (struct undo *) malloc(sizeof(struct undo));
+      if (!undo) {
+        return;
+      }
+      undo->undobuf = undo->redobuf = NULL;
+      if (len > 0) {
+        undo->undobuf = malloc(len);
+        if (!undo->undobuf) {
+          free(undo);
+          return;
+        }
+        copy(ed, undo->undobuf, pos, len);
+      }
+      if (bufsize > 0) {
+        undo->redobuf = malloc(bufsize);
+        if (!undo->redobuf) {
+          if (len > 0) free(undo->undobuf);
+          free(undo);
+          return;
+        }
+        memcpy(undo->redobuf, buf, bufsize);
+      }
+
       if (ed->undotail) ed->undotail->next = undo;
       undo->prev = ed->undotail;
       undo->next = NULL;
@@ -520,15 +545,6 @@ void replace(struct editor *ed, int pos, int len, unsigned char *buf, int bufsiz
       undo->pos = pos;
       undo->erased = len;
       undo->inserted = bufsize;
-      undo->undobuf = undo->redobuf = NULL;
-      if (len > 0) {
-        undo->undobuf = malloc(len);
-        copy(ed, undo->undobuf, pos, len);      
-      }
-      if (bufsize > 0) {
-        undo->redobuf = malloc(bufsize);
-        memcpy(undo->redobuf, buf, bufsize);
-      }
     }
   }
 

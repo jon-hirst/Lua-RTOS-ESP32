@@ -65,6 +65,7 @@ DRIVER_REGISTER_BEGIN(SDISPLAY,sdisplay,0,NULL,NULL);
 	DRIVER_REGISTER_ERROR(SDISPLAY, sdisplay, InvalidBrightness, "invalid brightness", SDISPLAY_ERR_INVALID_BRIGHTNESS);
 	DRIVER_REGISTER_ERROR(SDISPLAY, sdisplay, NotEnoughMemory, "not enough memory", SDISPLAY_ERR_NOT_ENOUGH_MEMORY);
 	DRIVER_REGISTER_ERROR(SDISPLAY, sdisplay, InvalidDigits, "invalid digits", SDISPLAY_ERR_INVALID_DIGITS);
+	DRIVER_REGISTER_ERROR(SDISPLAY, sdisplay, NotSetup, "is not set up", SDISPLAY_ERR_NOT_SETUP);
 DRIVER_REGISTER_END(SDISPLAY,sdisplay,0,NULL,NULL);
 
 static const sdisplay_t *sdisplay_get(uint8_t chipset) {
@@ -129,20 +130,37 @@ driver_error_t *sdisplay_setup(uint8_t chipset, sdisplay_device_t *device, uint8
 
 	va_end(args);
 
-	// Setup display type
+	// Setup display type; on failure the device's vtable is dropped: the
+	// surface functions must refuse instead of dereferencing a half-set-up
+	// display (see the per-call-state note in notes/design-flaws.md)
 	error = display->setup(device);
+	if (error) device->display = NULL;
 
 	return error;
 }
 
+/*
+ * (Lua-RTOS) See the per-call-state note in notes/design-flaws.md: the
+ * surface functions refuse instead of dereferencing the vtable when the
+ * display is not (or no longer) set up.
+ */
 driver_error_t *sdisplay_clear(sdisplay_device_t *device) {
+	if (!device->display) {
+		return driver_error(SDISPLAY_DRIVER, SDISPLAY_ERR_NOT_SETUP, NULL);
+	}
 	return device->display->clear(device);
 }
 
 driver_error_t *sdisplay_write(sdisplay_device_t *device, const char *data) {
+	if (!device->display) {
+		return driver_error(SDISPLAY_DRIVER, SDISPLAY_ERR_NOT_SETUP, NULL);
+	}
 	return device->display->write(device, data);
 }
 
 driver_error_t *sdisplay_brightness(sdisplay_device_t *device, uint8_t brightness) {
+	if (!device->display) {
+		return driver_error(SDISPLAY_DRIVER, SDISPLAY_ERR_NOT_SETUP, NULL);
+	}
 	return device->display->brightness(device, brightness);
 }

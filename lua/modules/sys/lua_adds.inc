@@ -277,22 +277,28 @@ int LuaTryLockRaw(int ms) {
 #define LuaVMInactive()   ((void)0)
 #endif
 
-static void get_prompt (lua_State *L, int firstline, char *path) {
+/*
+ * (Lua-RTOS) See the repl-note in notes/design-flaws.md: the prompt is
+ * appended with bounded strncat/strlcat (the old unconditional appends
+ * could walk past the caller's buffer for a long cwd or a long _PROMPT).
+ */
+static void get_prompt (lua_State *L, int firstline, char *path, size_t siz) {
+  path[0] = '\0';
+
   lua_getglobal(L, firstline ? "_PROMPT" : "_PROMPT2");
   char *p = (char *)lua_tostring(L, -1);
 
   if (p == NULL) {
       if (firstline) {
-          if (getcwd(path, PATH_MAX + 10)) {
-              path = strncat(path, " ", PATH_MAX + 10);
-              path = strncat(path, LUA_PROMPT, PATH_MAX + 10);
+          if (getcwd(path, siz - (strlen(" ") + strlen(LUA_PROMPT) + 1))) {
+              strlcat(path, " ", siz);
+              strlcat(path, LUA_PROMPT, siz);
           }
       } else {
-
-		  strncpy(path, LUA_PROMPT2, PATH_MAX + 10);
+          strlcat(path, LUA_PROMPT2, siz);
       }
   } else {
-      strncpy(path, p, PATH_MAX + 10);
+      strlcpy(path, p, siz);
   }
 }
 
@@ -303,7 +309,7 @@ static int luaos_pushline (lua_State *L, int firstline) {
   char *b = buffer;
   size_t l;
 
-  get_prompt(L, firstline, prmt);
+  get_prompt(L, firstline, prmt, PATH_MAX + 21);
 
   int readstatus = lua_readline(L, b, prmt);
 
@@ -436,8 +442,16 @@ static int luaos_pmain (lua_State *L) {
 
   status_set(STATUS_LUA_INTERPRETER, 0x00000000);
 
-  for(;;)
+  for(;;) {
       doREPL(L);  /* do read-eval-print loop */
+
+      /* (Lua-RTOS) See the repl-note in notes/design-flaws.md: doREPL
+       * returns only when the console gave EOF / a read error (the normal
+       * path never returns). A broken or closed console used to spin the
+       * prompt+read loop at full speed from here; back off so it is a
+       * lazy retry, not a hot loop. */
+      vTaskDelay(pdMS_TO_TICKS(200));
+  }
 
   lua_pushboolean(L, 1);  /* signal no errors */
   return 1;

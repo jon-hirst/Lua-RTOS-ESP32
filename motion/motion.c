@@ -58,7 +58,15 @@ void motion_prepare(motion_constraints_t *pconstraints, motion_t *pmotion) {
 		pmotion->_get_duration = s_curve_get__duration;
     }
 
-    pmotion->_prepare(pmotion);
+    // (Lua-RTOS) See the motion-vtable note in notes/design-flaws.md: an
+    // unknown profile used to call the (not yet installed) vtable
+    else {
+        return;  // unsupported profile: leave the motion untouched
+    }
+
+    if (pmotion->_prepare) {
+        pmotion->_prepare(pmotion);
+    }
 }
 
 void motion_constraint_t(motion_t *pmotion, float t) {
@@ -66,7 +74,9 @@ void motion_constraint_t(motion_t *pmotion, float t) {
         pmotion->s_curve.t  = t;
     }
 
-    pmotion->_prepare(pmotion);
+    if (pmotion->_prepare) {
+        pmotion->_prepare(pmotion);
+    }
 }
 
 void motion_dump(motion_t *pmotion) {

@@ -106,14 +106,17 @@
 #undef  LUA_COPYRIGHT
 #define LUA_COPYRIGHT	"Lua RTOS " LUA_OS_VER " powered by " LUA_RELEASE 
 
-#undef  LUAI_THROW
-#define LUAI_THROW(L,c)	longjmp((c)->b, 1)
-
-#undef  LUAI_TRY
-#define LUAI_TRY(L,c,a)	if (setjmp((c)->b) == 0) { a }
-
-#undef  luai_jmpbuf
-#define luai_jmpbuf jmp_buf
+/*
+ * (Lua-RTOS) See the exception-mechanism note in notes/design-flaws.md:
+ * the stale Lua 5.4-convention LUAI_THROW/LUAI_TRY/luai_jmpbuf overrides
+ * that lived here are gone. They were dead for every consumer (the Lua
+ * core's ldo.c carries its own Xtensa windowed-ABI trampoline and selects
+ * among its branches internally; nothing below lua/src uses these
+ * macros), but a future include-order or toolchain change that surfaced
+ * the 3-arg LUAI_TRY to the 4-arg core would have compiled into a silent
+ * arity trap — exactly the "which one is real?" regression the audit
+ * recorded.
+ */
 
 #undef LUA_TMPNAMBUFSIZE
 #define LUA_TMPNAMBUFSIZE	32

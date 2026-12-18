@@ -99,6 +99,7 @@ driver_error_t *sdisplay_brightness(sdisplay_device_t *device, uint8_t brightnes
 #define  SDISPLAY_ERR_INVALID_BRIGHTNESS  (DRIVER_EXCEPTION_BASE(SDISPLAY_DRIVER_ID) |  2)
 #define  SDISPLAY_ERR_NOT_ENOUGH_MEMORY   (DRIVER_EXCEPTION_BASE(SDISPLAY_DRIVER_ID) |  3)
 #define  SDISPLAY_ERR_INVALID_DIGITS      (DRIVER_EXCEPTION_BASE(SDISPLAY_DRIVER_ID) |  4)
+#define  SDISPLAY_ERR_NOT_SETUP           (DRIVER_EXCEPTION_BASE(SDISPLAY_DRIVER_ID) |  5)
 
 extern const int sdisplay_errors;
 extern const int sdisplay_error_map;

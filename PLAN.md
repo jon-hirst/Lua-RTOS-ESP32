@@ -5623,7 +5623,7 @@ preserved), a second rcswitch async listen (refused instead of a second
 thread over the same receiver), and rcswitch blocking mode after async
 (the receiver released cleanly under the guard).
 
-TODO: Design flaw F24 — misc architecturally fragile pieces
+DONE: Design flaw F24 — misc architecturally fragile pieces
 portDISABLE_INTERRUPTS as pseudo-critical-section for multi-second ops (and only
 one core); REPL EOF hot busy loop + prompt stack overflow; restart-on-exit leaves
 stale cached lua_State and detached threads on freed states; two competing
@@ -5632,4 +5632,73 @@ edit.c unchecked undo-list mallocs; NMEA native task over collectible Lua
 userdata; LoRa gateway downlink silently unimplemented; Paho port stack magic and
 sync flash I/O in transport threads + default-unverified TLS; partition subtype/
 LFS block size with no cross-validation; sdisplay/motion unguarded vtables (Flaw 24).
+
+The grab-bag was scoped honestly to a one-session subset, with the rule
+stated once: one mechanism per mechanism, dead overrides do not survive
+next to a live one; pseudo-critical sections hold no slow calls; a surface
+refuses what it cannot serve.
+
+Carried out across six steps: the stale exception overrides removed from
+luaconf_custom.h (step 1); the REPL EOF backoff and the bounded prompt
+builder (step 2); sensor/encoder dispatcher creation out of the
+interrupts-off window (step 3); sdisplay's failed-setup vtable drop with
+NOT_SETUP refusals and motion's guarded profile/vtable calls (step 4);
+edit.c's checked undo allocations (step 5); the user's idf.py build
+passing, with the carried-out list and the documented residuals
+(restart-on-exit stale state, FabGL OOM, NMEA collectible pointer, LoRa
+gateway downlink, Paho/TLS fidelities, format constants, HTTP/telnet trust
+model — cross-ref flaw 9) recorded in notes/design-flaws.md, and the header
+closed (step 6). No flaw-number tags in the touched source comments.
+
+DONE: F24 step 1 — the rule, and the two exception mechanisms de-duplicated (lua/common/luaconf_custom.h)
+Carried out. The stale LUAI_THROW/LUAI_TRY/luai_jmpbuf overrides in luaconf_custom.h are gone with the rationale on site: dead for every consumer, a silent arity trap for a future include-order change (the core's ldo.c carries its own Xtensa windowed-ABI trampoline and selects among its branches internally).
+The rule: one mechanism per mechanism (the core's hand-rolled Xtensa
+trampoline is the exception machinery; dead overrides with mismatching
+conventions do not survive next to it). The stale LUAI_THROW/LUAI_TRY/
+luai_jmpbuf overrides in luaconf_custom.h (3-arg Lua 5.4-convention LUAI_TRY
+vs the 4-arg core) are removed — dead for every consumer, a silent arity
+trap for a future include-order change.
+
+DONE: F24 step 2 — the REPL EOF loop and the prompt builder (lua/modules/sys/lua_adds.inc)
+Carried out. The outer for(;;) doREPL() gained a 200 ms backoff (a broken console is a lazy retry instead of the hot prompt+read spin); get_prompt appends with bounded strlcat/strlcpy against the caller-provided size (strncpy/appends gone).
+The outer for(;;) doREPL() spins at full speed when the console gives EOF
+or read errors (the only way doREPL returns): a 200 ms backoff makes the
+broken console a lazy retry. The prompt builder's unconditional appends
+become bounded strlcat/strlcpy against the caller's size.
+
+DONE: F24 step 3 — pseudo-critical sections hold no slow calls (sys/drivers/sensor.c, sys/drivers/encoder.c)
+Carried out. sensor_register_callback and encoder_register_callback now create their isr_work dispatchers (xTaskCreate) OUTSIDE the interrupts-off window, keeping only the short field-update critical section inside.
+sensor_register_callback and encoder_register_callback ran xTaskCreate
+with interrupts disabled; the dispatcher creation runs before the short
+field-update critical section. The audit's named multi-second offenders
+were already gone (F13 removed sensor_unsetup's portDISABLE wrapper, F15
+bounded the gpio pulse measure), and dhtxx/ping28015 hold them only for
+short register pokes — corrections on record.
+
+DONE: F24 step 4 — sdisplay and motion refuse before assuming (sdisplay/sdisplay.c, sdisplay/sdisplay.h, motion/motion.c)
+Carried out. A failed sdisplay_setup drops the device vtable (display = NULL); the clear/write/brightness surface functions refuse with the new SDISPLAY_ERR_NOT_SETUP (registered) instead of dereferencing a half-set-up display; motion_prepare leaves an unknown profile untouched and both vtable call sites guard _prepare.
+A failed sdisplay_setup drops the device's vtable, and the three surface
+functions (write/clear/brightness) refuse with the new SDISPLAY_ERR_NOT_SETUP
+instead of dereferencing a half-set-up display. motion_prepare/constraint_t
+guard the profile (unknown profile leaves the motion untouched; a NULL
+_prepare is never called).
+
+DONE: F24 step 5 — edit.c undo allocations are checked (sys/editor/edit.c)
+Carried out. The undo node, the erased-buffer payload and the redobuf payload are each checked and the failure unwinds (node freed, payloads freed) instead of linking NULL nodes into the undo list or copying through NULL payloads.
+The undo node and its erased/redobuf payloads are checked and unwound on
+failure, instead of linking NULL nodes into the undo list and copying
+through NULL payloads.
+
+DONE: F24 step 6 — compile check and close out
+The user ran idf.py build — passed. F24 header closed. Compile-verified
+only; hardware-exercisable checks: a normal REPL session (prompt rendering
+unchanged with long cwd paths, multiline input intact), a closed or broken
+console (the idle retry is visibly throttled instead of a hot spin), a
+segment display whose chipset setup fails (the surface functions report
+"is not set up" instead of dereferencing the half-set-up device), a
+stepper move on a unit after motion_prepare (vtable guard transparent for
+supported profiles), the editor's undo under memory pressure (no NULL
+nodes in the undo list), and a sensor/encoder callback registration
+(dispatcher creation outside the interrupts-off window; the registration
+itself unchanged).
 

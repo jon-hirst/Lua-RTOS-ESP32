@@ -823,6 +823,18 @@ driver_error_t *sensor_register_callback(sensor_instance_t *unit, sensor_callbac
         return driver_error(SENSOR_DRIVER, SENSOR_ERR_CALLBACKS_NOT_ALLOWED, NULL);
     }
 
+    // (Lua-RTOS) See the pseudo-critical note in notes/design-flaws.md:
+    // the dispatcher creation (xTaskCreate) used to run inside the
+    // interrupts-off window; it runs first, the field update below is the
+    // short critical section
+    if (isr_work_create(&sensor_work, "sensor", sensor_work_run,
+                        sizeof(sensor_deferred_data_t), 10,
+                        CONFIG_LUA_RTOS_LUA_THREAD_STACK_SIZE,
+                        CONFIG_LUA_RTOS_LUA_THREAD_PRIORITY,
+                        xPortGetCoreID()) < 0) {
+        return driver_error(SENSOR_DRIVER, SENSOR_ERR_NOT_ENOUGH_MEMORY, NULL);
+    }
+
     portDISABLE_INTERRUPTS();
 
     // Find for a free callback
@@ -837,17 +849,6 @@ driver_error_t *sensor_register_callback(sensor_instance_t *unit, sensor_callbac
     if (i == SENSOR_MAX_CALLBACKS) {
         portENABLE_INTERRUPTS();
         return driver_error(SENSOR_DRIVER, SENSOR_ERR_NO_MORE_CALLBACKS, NULL);
-    }
-
-    // One isr_work dispatch instance (isr_work.h): the ISR posts copied
-    // payload items and callbacks run from the dispatcher task.
-    if (isr_work_create(&sensor_work, "sensor", sensor_work_run,
-                        sizeof(sensor_deferred_data_t), 10,
-                        CONFIG_LUA_RTOS_LUA_THREAD_STACK_SIZE,
-                        CONFIG_LUA_RTOS_LUA_THREAD_PRIORITY,
-                        xPortGetCoreID()) < 0) {
-        portENABLE_INTERRUPTS();
-        return driver_error(SENSOR_DRIVER, SENSOR_ERR_NOT_ENOUGH_MEMORY, NULL);
     }
 
     portENABLE_INTERRUPTS();

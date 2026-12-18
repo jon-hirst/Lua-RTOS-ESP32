@@ -995,6 +995,35 @@ lifecycle.
 - **HTTP/telnet trust model is implicit**: remote-triggered Lua execution with
   no boundary layer, and per-request state in a Lua global (see flaw 9).
 
+**Partially fixed (F24, PLAN.md):** the carried-out subset, and the
+audited residuals that stay on record (each is its own design task):
+- Carried out: the stale, dead Lua-5.4-convention LUAI_THROW/LUAI_TRY/
+  luai_jmpbuf overrides in luaconf_custom.h (a silent arity trap next to
+  the core's hand-rolled Xtensa trampoline); the REPL's outer loop gained
+  a 200 ms backoff (doREPL returns only on console EOF/read failure — the
+  audit's hot prompt+read spin) and the prompt builder appends are
+  bounded; the remaining pseudo-critical sections no longer hold slow
+  calls (xTaskCreate in sensor/encoder register_callback moved outside
+  the interrupts-off window — the audit's named multi-second offenders
+  were already gone via F13/F15); sdisplay drops the device vtable on
+  failed setup and its surface functions refuse (new
+  SDISPLAY_ERR_NOT_SETUP) instead of dereferencing a half-set-up display;
+  motion_prepare/constraint_t guard the profile and the _prepare pointer;
+  edit.c's undo node and payloads are checked and unwound on failure.
+- On record (documented, not done): the restart-on-exit stale-state set
+  (cached `gL`, detached threads on freed states, TWDT subscription);
+  FabGL's vendored OOM propagation (counts before commits, swallowed
+  savedBackground reallocs, StringList::insert); the NMEA native task's
+  raw pointer into a collectible Lua userdata plus its 600 ms close race
+  and shared module-global parser; the LoRa single-channel gateway's
+  silently unimplemented downlink (`tmst` from `time(NULL)`); the Paho
+  port fidelities (stack magic, sync flash I/O in transport threads) and
+  the default-unverified TLS on HTTP (TLSv1.1, no CA store) and MQTT;
+  the partition subtype / LFS block size / ROMFS format constants with no
+  single source of truth or boot-time cross-validation; the
+  HTTP/telnet trust model (cross-referenced to flaw 9, whose framing
+  parser work already landed).
+
 ---
 
 ## Common thread

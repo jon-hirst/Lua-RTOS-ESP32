@@ -380,22 +380,25 @@ driver_error_t *encoder_write(encoder_h_t *h, int32_t val) {
 }
 
 driver_error_t *encoder_register_callback(encoder_h_t *h, encoder_callback_t callback, int callback_id, uint8_t deferred) {
-	portDISABLE_INTERRUPTS();
-
-	h->callback = callback;
-	h->callback_id = callback_id;
-	h->deferred = deferred;
-
+	// (Lua-RTOS) See the pseudo-critical note in notes/design-flaws.md:
+	// the field updates are a short critical section; the dispatcher
+	// creation (xTaskCreate) used to run inside it — interrupts off
+	// across a task-creation
 	if (deferred) {
 		if (isr_work_create(&encoder_work, "encoder", encoder_work_run,
 		                    sizeof(encoder_deferred_data_t), 10,
 		                    CONFIG_LUA_RTOS_LUA_THREAD_STACK_SIZE,
 		                    CONFIG_LUA_RTOS_LUA_THREAD_PRIORITY,
 		                    xPortGetCoreID()) < 0) {
-			portENABLE_INTERRUPTS();
 			return driver_error(ENCODER_DRIVER, ENCODER_ERR_NOT_ENOUGH_MEMORY, NULL);
 		}
 	}
+
+	portDISABLE_INTERRUPTS();
+
+	h->callback = callback;
+	h->callback_id = callback_id;
+	h->deferred = deferred;
 
 	portENABLE_INTERRUPTS();
 
