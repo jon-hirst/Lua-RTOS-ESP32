@@ -370,46 +370,42 @@ driver_error_t *can_setup(int32_t unit, uint32_t speed, uint16_t rx_size) {
 
     g_config.rx_queue_len = rx_size;
     g_config.tx_queue_len = rx_size;
-    switch(speed) {
-        case 1000: {
-        	twai_timing_config_t set_config = TWAI_TIMING_CONFIG_1MBITS();
-            memcpy(&t_config, &set_config, sizeof(set_config));
+
+    // (Lua-RTOS) See the driver-family note in notes/design-flaws.md: the
+    // eight hand-copied timing case blocks became this table; the old copy
+    // had `case 250:` selecting TWAI_TIMING_CONFIG_25KBITS(), configuring
+    // 250 kbit/s at 1/10th the speed. A rate the table does not know falls
+    // back to 25 kbit/s with a syslog, not silently.
+    {
+        unsigned int i;
+        unsigned int found = 0;
+
+        static const struct {
+            int32_t kbits;
+            twai_timing_config_t config;
+        } timing_table[] = {
+            { 1000, TWAI_TIMING_CONFIG_1MBITS() },
+            { 800,  TWAI_TIMING_CONFIG_800KBITS() },
+            { 500,  TWAI_TIMING_CONFIG_500KBITS() },
+            { 250,  TWAI_TIMING_CONFIG_250KBITS() },
+            { 125,  TWAI_TIMING_CONFIG_125KBITS() },
+            { 100,  TWAI_TIMING_CONFIG_100KBITS() },
+            { 50,   TWAI_TIMING_CONFIG_50KBITS() },
+            { 25,   TWAI_TIMING_CONFIG_25KBITS() },
+        };
+
+        for (i = 0; i < (sizeof(timing_table) / sizeof(timing_table[0])); i++) {
+            if (timing_table[i].kbits == speed) {
+                memcpy(&t_config, &timing_table[i].config, sizeof(t_config));
+                found = 1;
+                break;
             }
-            break;
-        case 800: {
-        	twai_timing_config_t set_config = TWAI_TIMING_CONFIG_800KBITS();
-            memcpy(&t_config, &set_config, sizeof(set_config));
-            }
-            break;
-        case 500: {
-        	twai_timing_config_t set_config = TWAI_TIMING_CONFIG_500KBITS();
-            memcpy(&t_config, &set_config, sizeof(set_config));
-            }
-            break;
-        case 250: {
-        	twai_timing_config_t set_config = TWAI_TIMING_CONFIG_25KBITS();
-            memcpy(&t_config, &set_config, sizeof(set_config));
-            }
-            break;
-        case 125: {
-        	twai_timing_config_t set_config = TWAI_TIMING_CONFIG_125KBITS();
-            memcpy(&t_config, &set_config, sizeof(set_config));
-            }
-            break;
-        case 100: {
-        	twai_timing_config_t set_config = TWAI_TIMING_CONFIG_100KBITS();
-            memcpy(&t_config, &set_config, sizeof(set_config));
-            }
-            break;
-        case 50: {
-        	twai_timing_config_t set_config = TWAI_TIMING_CONFIG_50KBITS();
-            memcpy(&t_config, &set_config, sizeof(set_config));
-            }
-            break;
-        default: {
-        	twai_timing_config_t set_config = TWAI_TIMING_CONFIG_25KBITS();
-            memcpy(&t_config, &set_config, sizeof(set_config));
-            }
+        }
+
+        if (!found) {
+            syslog(LOG_WARNING, "can: speed %d not supported, using 25 kbit/s", speed);
+            memcpy(&t_config, &timing_table[sizeof(timing_table) / sizeof(timing_table[0]) - 1].config, sizeof(t_config));
+        }
     }
 
     // Start CAN module

@@ -121,7 +121,6 @@ void st7789_set_orientation(uint8_t m);
 void st7789_on();
 void st7789_off();
 void st7789_invert(uint8_t on);
-void st7789_addr_window(uint8_t write, int x0, int y0, int x1, int y1);
 void st7789_color(uint16_t *color, uint32_t len);
 void st7789_clear(uint32_t color);
 

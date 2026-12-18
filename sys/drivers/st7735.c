@@ -298,7 +298,17 @@ driver_error_t *st7735_init(uint8_t chip, uint8_t orientation, uint8_t address) 
 	driver_error_t *error;
 	gdisplay_caps_t *caps = gdisplay_ll_get_caps();
 
-	caps->addr_window = st7735_addr_window;
+	// Store the chipset first: the variant lookups below used to read the
+	// PREVIOUS value (possibly 0, i.e. variant[-1]) before the assignment
+	chipset = chip;
+
+	int vidx = chipset - CHIPSET_ST7735_VARIANT_OFFSET;
+	if ((vidx < 0) || (vidx >= (sizeof(variant) / sizeof(variant[0])))) {
+		return driver_error(GDISPLAY_DRIVER, GDISPLAY_ERR_CANNOT_SETUP,
+				"chipset is not an ST7735 variant");
+	}
+
+	caps->addr_window = gdisplay_ll_addr_window;
 	caps->on = NULL;
 	caps->off = NULL;
 	caps->invert = st7735_invert;
@@ -309,12 +319,9 @@ driver_error_t *st7735_init(uint8_t chip, uint8_t orientation, uint8_t address) 
 	caps->rdepth = 5;
 	caps->gdepth = 6;
 	caps->bdepth = 5;
-	caps->phys_width  = variant[chipset - CHIPSET_ST7735_VARIANT_OFFSET].height;
-	caps->phys_height = variant[chipset - CHIPSET_ST7735_VARIANT_OFFSET].width;
+	caps->phys_width  = variant[vidx].height;
+	caps->phys_height = variant[vidx].width;
 	caps->interface = GDisplaySPIInterface;
-
-	// Store chipset
-	chipset = chip;
 
     // Init SPI bus
 	if (caps->device == -1) {
@@ -396,55 +403,37 @@ driver_error_t *st7735_init(uint8_t chip, uint8_t orientation, uint8_t address) 
     return NULL;
 }
 
-void st7735_addr_window(uint8_t write, int x0, int y0, int x1, int y1) {
-	gdisplay_caps_t *caps = gdisplay_ll_get_caps();
-	uint32_t wd;
-
-    if ((x0 >= caps->width) || (y0 >= caps->height) || (x1 >= caps->width) || (y1 >= caps->height)) {
-        return;
-    }
-
-    x0 += caps->xstart;
-    x1 += caps->xstart;
-
-    y0 += caps->ystart;
-    y1 += caps->ystart;
-
-    wd  = (uint32_t)(x0 >> 8);
-	wd |= (uint32_t)(x0 & 0xff) << 8;
-	wd |= (uint32_t)(x1 >> 8) << 16;
-	wd |= (uint32_t)(x1 & 0xff) << 24;
-
-    gdisplay_ll_command(ST7735_CASET); // Column Address Set
-    gdisplay_ll_data32(wd);
-
-	wd  = (uint32_t)(y0 >> 8);
-	wd |= (uint32_t)(y0 & 0xff) << 8;
-	wd |= (uint32_t)(y1 >> 8) << 16;
-	wd |= (uint32_t)(y1 & 0xff) << 24;
-
-    gdisplay_ll_command(ST7735_PASET); // Row Address Set
-    gdisplay_ll_data32(wd);
-
-    gdisplay_ll_command((write?ST7735_RAMWR:ST7735_RAMRD));
-}
+/* (Lua-RTOS) The addr window moved to the shared gdisplay_ll_addr_window
+ * (see the driver-family note in notes/design-flaws.md): st7735, st7789
+ * and ili9341 carried byte-identical copies of it with three spellings of
+ * the same MIPI-DCS command values; the next coordinate fix is applied
+ * once, in the low-level layer. */
 
 void st7735_set_orientation(uint8_t m) {
 	gdisplay_caps_t *caps = gdisplay_ll_get_caps();
 	uint8_t orientation = m & 3; // can't be higher than 3
 	uint8_t madctl = 0;
+	int vidx = chipset - CHIPSET_ST7735_VARIANT_OFFSET;
+
+	// (Lua-RTOS) The variant index is array-derived and bounds-checked:
+	// an unexpected chipset value must never index past the table (the
+	// recorded hazard class in st7735/st7789)
+	if ((vidx < 0) || (vidx >= (sizeof(variant) / sizeof(variant[0])))) {
+		syslog(LOG_ERR, "st7735: chipset %d is not an ST7735 variant, orientation not applied", chipset);
+		return;
+	}
 
 	if ((orientation & 1)) {
-		caps->width  = variant[chipset - CHIPSET_ST7735_VARIANT_OFFSET].height;
-		caps->height = variant[chipset - CHIPSET_ST7735_VARIANT_OFFSET].width;
-		caps->ystart = variant[chipset - CHIPSET_ST7735_VARIANT_OFFSET].colstart;
-		caps->xstart = variant[chipset - CHIPSET_ST7735_VARIANT_OFFSET].rowstart;
+		caps->width  = variant[vidx].height;
+		caps->height = variant[vidx].width;
+		caps->ystart = variant[vidx].colstart;
+		caps->xstart = variant[vidx].rowstart;
 	}
 	else {
-		caps->width  = variant[chipset - CHIPSET_ST7735_VARIANT_OFFSET].width;
-		caps->height = variant[chipset - CHIPSET_ST7735_VARIANT_OFFSET].height;
-		caps->xstart = variant[chipset - CHIPSET_ST7735_VARIANT_OFFSET].colstart;
-		caps->ystart = variant[chipset - CHIPSET_ST7735_VARIANT_OFFSET].rowstart;
+		caps->width  = variant[vidx].width;
+		caps->height = variant[vidx].height;
+		caps->xstart = variant[vidx].colstart;
+		caps->ystart = variant[vidx].rowstart;
 	}
 
 	switch (orientation) {
@@ -520,7 +509,7 @@ void st7735_color(uint16_t *color, uint32_t len) {
 void st7735_clear(uint32_t color) {
 	gdisplay_caps_t *caps = gdisplay_ll_get_caps();
 
-	st7735_addr_window(1, 0, 0, caps->width - 1, caps->height - 1);
+	gdisplay_ll_addr_window(1, 0, 0, caps->width - 1, caps->height - 1);
 	st7735_color((uint16_t *)&color, caps->width * caps->height);
 }
 

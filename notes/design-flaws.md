@@ -756,6 +756,32 @@ is a copy of `wifi_check_error` down to its "missing wifi error case" text and
 its malloc-msg leak (`eth.c:98-108`); `sensor_get` returns the *set*-undefined
 code copied from `sensor_set` (`sensor.c:707-710`).
 
+**Fixed (F19, PLAN.md):** the rule, stated once: a function that exists
+byte-identical in N places becomes one shared function in the lowest layer
+they all already use, and table-shaped repetition becomes one table.
+
+- Displays: the three byte-identical `addr_window` copies (st7735/st7789/
+  ili9341, three macro spellings of the same MIPI-DCS values 0x2A/0x2B/
+  0x2C/0x2E) are one `gdisplay_ll_addr_window` in the dgdisplay ll layer,
+  wired through `caps->addr_window`. Bonus bug fixed during the migration:
+  `st7735_init` indexed the variant table before assigning `chipset` (the
+  previous value, possibly 0 → `variant[-1]`). The variant indexes are
+  bounds-checked at both sites (the audit's out-of-bounds hazard class,
+  mechanically impossible now for these two sites).
+- CAN: the eight timing case blocks are one rate-to-config table; the wrong
+  constant is fixed — `case 250:` configured 250 kbit/s as 25 kbit/s.
+- sensor: `sensor_get` has its own SENSOR_ERR_GET_UNDEFINED instead of the
+  set path's code.
+
+Audit corrections: `ili9341.c` holds its own file-static `chipset` today, so
+the "assigns st7735's file-static" aliasing cannot occur in the current code
+(and the shared functions ili9341 reuses do not index st7735's variant
+table); the eth "leak" is already handled by the driver_error one-free rule
+(heap msgs belong to the error, freed via driver_error_free) and the text
+already reads "missing eth error case". The wifi/eth check-error families
+stay separate rather than shared: their error domains (ESP_ERR_WIFI_* vs the
+eth set) genuinely differ, and a merged switch would be a copy of neither.
+
 ## 20. Newlib `--wrap` syscall shimming: process-global, incomplete, and coupled to newlib internals
 
 Only 11 symbols wrapped (`sys/CMakeLists.txt:194-227`), forced in with `-u`

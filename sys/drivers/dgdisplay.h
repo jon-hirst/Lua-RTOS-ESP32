@@ -117,6 +117,7 @@ gdisplay_caps_t *gdisplay_ll_get_caps();
 void gdisplay_ll_invalidate_buffer();
 uint8_t *gdisplay_ll_allocate_buffer(uint32_t size);
 void gdisplay_ll_free_buffer();
+void gdisplay_ll_addr_window(uint8_t write, int x0, int y0, int x1, int y1);
 uint8_t *gdisplay_ll_get_buffer();
 uint32_t gdisplay_ll_get_buffer_size();
 void gdisplay_ll_update(int x0, int y0, int x1, int y1, uint8_t *buffer);

@@ -5245,11 +5245,77 @@ twice for the same key (getspecific returns the new value), and a TSD
 destructor running at thread exit.
 
 
-TODO: Design flaw F19 — shared implementation layer for copy-paste driver families
+DONE: Design flaw F19 — shared implementation layer for copy-paste driver families
 Three display drivers with byte-identical addr_window; ili9341 aliases st7735
 file-statics (out-of-bounds variant index); eight near-identical CAN timing
 blocks with one wrong constant; net_eth_check_error copied from wifi_check_error
 including its leak (Flaw 19).
+
+The rule, stated once in notes/design-flaws.md Flaw 19: a function that
+exists byte-identical in N places becomes one shared function in the lowest
+layer they all already use, and table-shaped repetition becomes one table.
+
+Carried out across four steps: one gdisplay_ll_addr_window in the dgdisplay
+ll layer replacing the three byte-identical display copies, with the
+st7735-before-assignment variant indexing bug fixed and both variant sites
+bounds-checked (step 1); CAN's eight timing case blocks as one rate-to-config
+table with the 250 kbit/s constant fixed (step 2); sensor_get's own
+SENSOR_ERR_GET_UNDEFINED (step 3); the user's idf.py build passing, with the
+audit corrections on record (ili9341's own file-static — the aliasing cannot
+occur in current code; the eth leak already handled by the driver_error
+one-free rule; eth/wifi check-error staying separate on purpose because
+their error domains differ) and the header closed (step 4). No flaw-number
+tags in the touched source comments.
+
+Note (checked against the current code, 2026-12-18): two audit corrections —
+ili9341.c has its OWN file-static `chipset` today (the aliasing cannot
+happen with two statics; the shared st7735 functions used by ili9341 do not
+index st7735's variant table), and the eth/wifi "leak" is already handled by
+the driver_error one-free rule (heap msgs belong to the error). The live
+defects: the three byte-identical addr_window copies (with separate command
+code spellings of the same MIPI-DCS values), the unbounded
+`variant[chipset - offset]` indexing in st7735_set_orientation (the hazard
+class, live as an unchecked index), `can.setup`'s `case 250:` selecting
+TWAI_TIMING_CONFIG_25KBITS() — 250 kbit/s configured as 25 — and the eight
+hand-repeated timing blocks, `net.eth_check_error` text (fixed by prior
+passes, recorded), and sensor_get returning sensor_set's undefined-code
+(copy-paste).
+
+DONE: F19 step 1 — one addr_window for the SPI TFT family (sys/drivers/dgdisplay.{c,h}, st7735.c, st7789.c, ili9341.c, two headers)
+Carried out. New gdisplay_ll_addr_window() in the dgdisplay ll layer
+carries the single MIPI-DCS window set (literal 0x2A/0x2B/0x2C/0x2E: the
+three copies spelled the same values through separate driver macros); all
+three drivers point caps->addr_window at it; the three byte-identical
+functions and their header decls are deleted, so the next coordinate fix
+is applied once. Bonus live bug found and fixed while migrating:
+st7735_init indexed the variant table BEFORE `chipset = chip`, reading the
+previous value (possibly 0 → variant[-1]) — the assignment now happens
+first. Both st7735 sites guard the index with a sizeof-derived bound
+(out-of-range → init returns an error, set_orientation logs and returns).
+
+DONE: F19 step 2 — one CAN timing path (sys/drivers/can.c)
+Carried out. The eight hand-copied timing case blocks became one
+rate-to-config table (1000/800/500/250/125/100/50/25 kbit/s, IDF macros in
+one place); the wrong constant is fixed — `case 250:` selected
+TWAI_TIMING_CONFIG_25KBITS(), configuring 250 kbit/s at 1/10th the speed;
+an unlisted rate falls back to 25 kbit/s with a syslog instead of silently.
+
+DONE: F19 step 3 — sensor_get's own error code (sys/drivers/sensor.{c,h})
+Carried out. New SENSOR_ERR_GET_UNDEFINED (bit 16, registered as "get
+function is not defined"); sensor_get no longer returns sensor_set's
+SET_UNDEFINED code.
+
+DONE: F19 step 4 — compile check and close out
+The user ran idf.py build — passed. F19 header closed. Compile-verified
+only; hardware-exercisable checks: a display draw/rect/clear on ST7735,
+ST7789 and ILI9341 at all four orientations (the shared window set must
+behave identically to the retired copies; the st7735 init order fix covers
+first-init after a previous run), can.setup with speed 250 (now 250 kbit/s
+— previously configured at 25), can.setup with an unsupported speed
+(syslog fallback to 25 kbit/s), and sensor.get on a sensor declared without
+a get function (reports "get function is not defined" instead of the set
+error).
+
 
 TODO: Design flaw F20 — replace newlib --wrap syscall shimming with a real layer
 Only 11 symbols wrapped with -u link-order hacks; path translation and the GC-on-

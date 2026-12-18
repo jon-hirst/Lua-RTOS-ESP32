@@ -134,7 +134,7 @@ driver_error_t *st7789_init(uint8_t chip, uint8_t orientation, uint8_t address) 
 	driver_error_t *error;
 	gdisplay_caps_t *caps = gdisplay_ll_get_caps();
 
-	caps->addr_window = st7789_addr_window;
+	caps->addr_window = gdisplay_ll_addr_window;
 	caps->on = st7789_on;
 	caps->off = st7789_off;
 	caps->invert = st7789_invert;
@@ -201,38 +201,8 @@ driver_error_t *st7789_init(uint8_t chip, uint8_t orientation, uint8_t address) 
 	return NULL;
 }
 
-void st7789_addr_window(uint8_t write, int x0, int y0, int x1, int y1) {
-	gdisplay_caps_t *caps = gdisplay_ll_get_caps();
-	uint32_t wd;
-
-	if ((x0 >= caps->width) || (y0 >= caps->height) || (x1 >= caps->width) || (y1 >= caps->height)) {
-		return;
-	}
-
-	x0 += caps->xstart;
-	x1 += caps->xstart;
-
-	y0 += caps->ystart;
-	y1 += caps->ystart;
-
-	wd  = (uint32_t)(x0 >> 8);
-	wd |= (uint32_t)(x0 & 0xff) << 8;
-	wd |= (uint32_t)(x1 >> 8) << 16;
-	wd |= (uint32_t)(x1 & 0xff) << 24;
-
-	gdisplay_ll_command(ST7789_CASET);
-	gdisplay_ll_data32(wd);
-
-	wd  = (uint32_t)(y0 >> 8);
-	wd |= (uint32_t)(y0 & 0xff) << 8;
-	wd |= (uint32_t)(y1 >> 8) << 16;
-	wd |= (uint32_t)(y1 & 0xff) << 24;
-
-	gdisplay_ll_command(ST7789_RASET);
-	gdisplay_ll_data32(wd);
-
-	gdisplay_ll_command((write ? ST7789_RAMWR : ST7789_RAMRD));
-}
+/* (Lua-RTOS) The addr window moved to the shared gdisplay_ll_addr_window
+ * (see the driver-family note in notes/design-flaws.md). */
 
 void st7789_set_orientation(uint8_t m) {
 	gdisplay_caps_t *caps = gdisplay_ll_get_caps();
@@ -353,7 +323,7 @@ void st7789_color(uint16_t *color, uint32_t len) {
 void st7789_clear(uint32_t color) {
 	gdisplay_caps_t *caps = gdisplay_ll_get_caps();
 
-	st7789_addr_window(1, 0, 0, caps->width - 1, caps->height - 1);
+	gdisplay_ll_addr_window(1, 0, 0, caps->width - 1, caps->height - 1);
 	st7789_color((uint16_t *)&color, caps->width * caps->height);
 }
 

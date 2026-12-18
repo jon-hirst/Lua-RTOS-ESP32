@@ -177,6 +177,46 @@ void gdisplay_ll_free_buffer() {
 	gdisplay_ll_invalidate_buffer();
 }
 
+/*
+ * (Lua-RTOS) See the driver-family note in notes/design-flaws.md: the
+ * MIPI-DCS window set (CASET 0x2A / RASET 0x2B / RAMWR 0x2C / RAMRD 0x2E)
+ * is identical for every TFT in this family; the three hand-copied
+ * st7735/st7789/ili9341 functions became this one, so the next coordinate
+ * fix is applied once.
+ */
+void gdisplay_ll_addr_window(uint8_t write, int x0, int y0, int x1, int y1) {
+	gdisplay_caps_t *caps = gdisplay_ll_get_caps();
+	uint32_t wd;
+
+	if ((x0 >= caps->width) || (y0 >= caps->height) || (x1 >= caps->width) || (y1 >= caps->height)) {
+		return;
+	}
+
+	x0 += caps->xstart;
+	x1 += caps->xstart;
+
+	y0 += caps->ystart;
+	y1 += caps->ystart;
+
+	wd  = (uint32_t)(x0 >> 8);
+	wd |= (uint32_t)(x0 & 0xff) << 8;
+	wd |= (uint32_t)(x1 >> 8) << 16;
+	wd |= (uint32_t)(x1 & 0xff) << 24;
+
+	gdisplay_ll_command(0x2A); // Column Address Set
+	gdisplay_ll_data32(wd);
+
+	wd  = (uint32_t)(y0 >> 8);
+	wd |= (uint32_t)(y0 & 0xff) << 8;
+	wd |= (uint32_t)(y1 >> 8) << 16;
+	wd |= (uint32_t)(y1 & 0xff) << 24;
+
+	gdisplay_ll_command(0x2B); // Row Address Set
+	gdisplay_ll_data32(wd);
+
+	gdisplay_ll_command(write ? 0x2C /* RAMWR */ : 0x2E /* RAMRD */);
+}
+
 uint8_t *gdisplay_ll_get_buffer() {
 	return buff;
 }

@@ -190,7 +190,6 @@ uint32_t st7735_height();
 void st7735_on();
 void st7735_off();
 void st7735_invert(uint8_t on);
-void st7735_addr_window(uint8_t write, int x0, int y0, int x1, int y1);
 void st7735_color(uint16_t *color, uint32_t len);
 void st7735_clear(uint32_t color);
 

@@ -206,7 +206,7 @@ driver_error_t *ili9341_init(uint8_t chip, uint8_t orientation, uint8_t address)
 	driver_error_t *error;
 	gdisplay_caps_t *caps = gdisplay_ll_get_caps();
 
-	caps->addr_window = st7735_addr_window;
+	caps->addr_window = gdisplay_ll_addr_window;
 	caps->on = st7735_on;
 	caps->off = st7735_off;
 	caps->invert = st7735_invert;

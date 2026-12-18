@@ -90,6 +90,7 @@ DRIVER_REGISTER_BEGIN(SENSOR,sensor,0,NULL,NULL);
     DRIVER_REGISTER_ERROR(SENSOR, sensor, InvalidValue, "invalid value", SENSOR_ERR_INVALID_VALUE);
     DRIVER_REGISTER_ERROR(SENSOR, sensor, SensorDetached, "sensor detached", SENSOR_ERR_DETACHED);
     DRIVER_REGISTER_ERROR(SENSOR, sensor, InvalidPropertyIndex, "invalid property index", SENSOR_ERR_INVALID_PROPERTY_INDEX);
+    DRIVER_REGISTER_ERROR(SENSOR, sensor, GetUndefined, "get function is not defined", SENSOR_ERR_GET_UNDEFINED);
 DRIVER_REGISTER_END(SENSOR,sensor,0,NULL,NULL);
 
 // One isr_work instance (isr_work.h): the queue owns each item's copied
@@ -772,9 +773,10 @@ driver_error_t *sensor_get(sensor_instance_t *unit, const char *id, sensor_value
 
     *value = NULL;
 
-    // Sanity checks
+    // Sanity checks (see the driver-family note in notes/design-flaws.md:
+    // this used to return sensor_set's undefined-set code, copied)
     if (!unit->sensor->get) {
-        return driver_error(SENSOR_DRIVER, SENSOR_ERR_SET_UNDEFINED, NULL);
+        return driver_error(SENSOR_DRIVER, SENSOR_ERR_GET_UNDEFINED, NULL);
     }
 
     mtx_lock(&unit->mtx);
