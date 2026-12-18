@@ -5387,10 +5387,73 @@ record as the goal; the wrap list remains coupled to one newlib revision,
 now concentrated in the single WRAPPED_SYSCALLS block.
 
 
-TODO: Design flaw F21 — get the global mount mutex off the syscall hot path
+DONE: Design flaw F21 — get the global mount mutex off the syscall hot path
 Every open/stat/rename takes the global recursive mutex, and it is held during
 backend operations including LFS format erasing 12 MB sector by sector —
 minutes-long VFS-wide stall, priority inversion, boot watchdog trips (Flaw 21).
+
+The rule, stated once in notes/design-flaws.md Flaw 21: the hot-path mutex
+guards the mount TABLE only (take, touch, release — microseconds); slow
+file-system backends run under a dedicated backendmtx, so a partition erase
+blocks other mount operations — that is its job — but never a path lookup.
+Lock order: backendmtx is acquired without holding mtx and nests mtx
+inside; an mtx holder never acquires backendmtx — no deadlock by
+construction.
+
+Carried out across three steps: backendmtx beside the hot-path mutex, with
+the lock order documented at the declarations (step 1); mount()/umount()
+restructured into three-phase prepare/backend/commit with shared re-run
+check helpers held airtight through the commit, so the first-mount LFS
+format (the recorded 12 MB erase) runs with no mutex on the lookup path,
+plus two fixes made while restructuring (errno preservation in the re-check
+and the strdup-failure undo of the already-live backend) (step 2); the
+user's idf.py build passed, design-flaws.md Flaw 21 carries the rule,
+fixes, the audit correction (fs.format already released before formatting;
+the minutes-long hold was mount-on-first-use), the residual (a single
+recursive lookup mutex; sharding is future work) and the header closed
+(step 3). No flaw-number tags in the touched source comments.
+
+Note (checked against the current code, 2026-12-18): the Lua fs.format path
+(os_format) already releases the lock before formatting (it only borrows
+mount_get_mount_point_for_path briefly); the recorded minutes-long hold is
+mount-on-first-use — mount() holds the global mutex across the backend call,
+and LFS's backend formats-on-mount-failure (erases 12 MB sector by sector
+inside vfs_lfs_mount). umount has the same shape with shorter backends.
+
+DONE: F21 step 1 — the rule and the backend mutex (sys/sys/mount.c)
+Carried out. New `backendmtx` (MTX_DEF, initialized at _mount_init) beside
+the (unchanged, recursive) hot-path `mtx`. The rule and the lock order are
+documented at the declarations: backendmtx is acquired without holding mtx,
+nests mtx inside; an mtx holder never acquires backendmtx — no deadlock by
+construction.
+
+DONE: F21 step 2 — mount()/umount() restructured (sys/sys/mount.c)
+Carried out. Both functions are now three-phase (prepare under mtx →
+backend with NO mutexes under backendmtx → commit under mtx), sharing
+mount_backend_prepare_checks / umount_prepare_checks helpers that both
+passes re-run: the re-check right after taking backendmtx (held through the
+commit) keeps two mutators from ever interleaving their prepare/backend/
+commit sequences, without holding the hot-path mutex during the backend — a
+first-mount LFS format (12 MB sector-by-sector erase inside vfs_lfs_mount)
+now blocks other mount operations only, never a path lookup. Two extra
+fixes made while restructuring: the re-check failure no longer overrides
+the check helper's errno, and mount()'s commit strdup failure undoes the
+already-live backend (the umount backend is called) instead of leaving a
+mounted filesystem behind an unregistered mount point (a pre-existing
+wart).
+
+DONE: F21 step 3 — compile check and close out
+The user ran idf.py build — passed. F21 header closed. Compile-verified
+only; hardware-exercisable checks: a first-time mount of an erased LFS
+partition (mount blocks, formats for minutes, and DURING the format other
+file I/O on already-mounted filesystems keeps flowing and the console stays
+responsive — previously the whole VFS stalled), a concurrent mount() from a
+second script during that backend (serialized by backendmtx, no interleaved
+commit), mount/umount/mount cycles (the strdup-undo path only on OOM, but
+the mount point is always exactly consistent), and file I/O before and
+after the backends (path translation intact through the restructured
+checks).
+
 
 TODO: Design flaw F22 — no silent-failure or dead-stub APIs at the driver surface
 i2c_flush/setspeed/start/stop/write_address are #if 0-gutted but return success;

@@ -830,6 +830,25 @@ entire VFS, priority-inverting the Lua task and tripping boot watchdogs.
 Layering is inverted: the most frequent operation (path lookup) guards a tiny
 table through the same lock that guards the slowest.
 
+**Fixed (F21, PLAN.md):** the rule, stated once: the hot-path mutex guards
+the mount TABLE only (take, touch, release — microseconds); slow
+file-system backends run under a dedicated `backendmtx`, so a partition
+erase blocks other mount operations — that is its job — but never a path
+lookup. Lock order: backendmtx is acquired without holding mtx and nests
+mtx inside; an mtx holder never acquires backendmtx — no deadlock by
+construction. `mount()` and `umount()` are three-phase (prepare under mtx →
+backend with no mutexes under backendmtx → commit under mtx) with
+shared prepare-check helpers re-run after backendmtx is taken and held
+through the commit, so mutators never interleave their sequence mid-backend.
+Extra fixes during the restructure: the commit's strdup failure undoes the
+already-live backend (the pre-existing wart let a mounted filesystem sit
+behind an unregistered mount point). Audit corrections: the Lua
+`fs.format` path already released the lock before formatting — the recorded
+minutes-long hold is mount-on-first-use (LFS formats on mount failure,
+inside the backend call). Residual: the hot-path mutex is still one
+recursive lock for lookups; a per-mount-table read-copy or finer sharding
+is future work, not needed at the observed lookup costs.
+
 ## 22. Silent-failure and dead-stub APIs
 
 - Five I2C APIs are `#if 0`-gutted but keep real signatures —

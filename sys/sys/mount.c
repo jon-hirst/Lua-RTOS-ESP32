@@ -63,10 +63,26 @@
 
 struct mtx mtx;
 
+/*
+ * (Lua-RTOS) See the mount-locking note in notes/design-flaws.md: two
+ * locks with two very different hold times. `mtx` (recursive) guards the
+ * mount TABLE only — every path-based syscall takes and releases it around
+ * a table scan, so hold times are microseconds. `backendmtx` serializes
+ * the slow file-system backends (mount, umount, format — including a
+ * first-mount LFS format that erases a whole partition sector by sector);
+ * a backend blocks other mount/umount operations, which is its job, but it
+ * can never be holding `mtx`, so it can never stall a path lookup. Lock
+ * order: backendmtx is acquired without holding mtx, and nests mtx inside
+ * it; an mtx holder never acquires backendmtx — no deadlock by
+ * construction.
+ */
+static struct mtx backendmtx;
+
 static bool _inited = false;
 
 void _mount_init() {
 	mtx_init(&mtx, NULL, NULL, MTX_RECURSE);
+	mtx_init(&backendmtx, NULL, NULL, MTX_DEF);
 	_inited = true;
 }
 
@@ -630,6 +646,61 @@ struct mount_pt *mount_get_mount_point_for_fs(const char *fs) {
 	return NULL;
 }
 
+
+/*
+ * (Lua-RTOS) See the mount-locking note in notes/design-flaws.md: the
+ * three-phase structure keeps the hot-path mutex off the slow backends.
+ * Both mount() and umount() use it:
+ *
+ *   - prepare: the table checks under `mtx` only;
+ *   - backend: the file-system backend called with NO mutexes (under
+ *     backendmtx), so a first-mount format erasing a partition cannot
+ *     stall a path lookup;
+ *   - commit: the table update back under `mtx`.
+ *
+ * The table can change between prepare and commit (only mutators change
+ * it, and they hold backendmtx, so only OUR OWN phases can interleave with
+ * concurrent readers — readers see a consistent table either way): the
+ * cheap checks are therefore re-run right after backendmtx is taken, with
+ * backendmtx still held through the commit, so two mutators can never
+ * interleave their prepare/backend/commit sequences.
+ */
+static int mount_backend_prepare_checks(const char *fs, const char *npath, struct mount_pt **mountp) {
+    // Caller holds mtx
+    if (!(*mountp = mount_get_mount_point_for_fs(fs))) {
+        // File system is not enabled
+        errno = ENODEV;
+        return -1;
+    }
+
+    if (mount_is_mounted(fs)) {
+        // fs is mounted, can't be mounted again
+        errno = EBUSY;
+        return -1;
+    }
+
+    if (mount_get_mount_point_for_path(npath) != NULL) {
+        // There is one file system mounted for this target
+        errno = EINVAL;
+        return -1;
+    }
+
+    // Avoid mounting spiffs when lfs is mounted and vice-versa
+    if (	((strcmp(fs,"spiffs") == 0) && mount_is_mounted("lfs")) ||
+            ((strcmp(fs,"lfs") == 0) && mount_is_mounted("spiffs"))) {
+        errno = EPERM;
+        return -1;
+    }
+
+    if (!(*mountp)->mount) {
+        // No backend function: not mountable at all
+        errno = EINVAL;
+        return -1;
+    }
+
+    return 0;
+}
+
 int mount(const char *target, const char *fs) {
     struct mount_pt *mount;
 
@@ -643,6 +714,7 @@ int mount(const char *target, const char *fs) {
         return -1;
     }
 
+    // ---- Phase 1: prepare (table checks under the hot-path mutex) ----
 	mtx_lock(&mtx);
 
 	char *npath = mount_normalize_path(target);
@@ -669,83 +741,96 @@ int mount(const char *target, const char *fs) {
         return -1;
     }
 
-    if (!(mount = mount_get_mount_point_for_fs(fs))) {
-    		free(npath);
-
-    		mtx_unlock(&mtx);
-
-    		// File system is not enabled
-    		errno = ENODEV;
-    		return -1;
-    }
-
-    if (mount_is_mounted(fs)) {
-		free(npath);
-
-		mtx_unlock(&mtx);
-
-		// fs is mounted, can't be mounted again
-		errno = EBUSY;
-		return -1;
-    }
-
-    if (mount_get_mount_point_for_path(npath) != NULL) {
-		free(npath);
-
-		mtx_unlock(&mtx);
-
-		// The is one file system mounted for this target
-		errno = EINVAL;
-		return -1;
-    }
-
-    if (mount->mount) {
-    		// Avoid mounting spiffs when lfs is mounted and vice-versa
-    		if (	((strcmp(fs,"spiffs") == 0) && mount_is_mounted("lfs")) ||
-    			((strcmp(fs,"lfs") == 0) && mount_is_mounted("spiffs"))) {
-        		free(npath);
-        		mtx_unlock(&mtx);
-        		errno = EPERM;
-    			return -1;
-    		}
-
-    		if (mount->mount(npath) == 0) {
-            if (!(mount->fpath = strdup(npath))) {
-                free(npath);
-
-                mtx_unlock(&mtx);
-
-                errno = ENOMEM;
-                return -1;
-            }
-
-            mount->mounted = 1;
-        } else {
-            // Backend mount failed: report the backend's errno, or a
-            // generic I/O error if it did not set one
-            if (errno == 0) {
-                errno = EIO;
-            }
-
-            free(npath);
-            mtx_unlock(&mtx);
-            return -1;
-        }
-    } else {
-        // No backend function: not mountable at all
+    if (mount_backend_prepare_checks(fs, npath, &mount) != 0) {
         free(npath);
-
         mtx_unlock(&mtx);
+        return -1;
+    }
 
+    // ---- Phase 2: backend (no mutexes; backendmtx serializes) ----
+	mtx_unlock(&mtx);
+
+	mtx_lock(&backendmtx);
+
+	// The table may have changed while we were not holding backendmtx:
+	// re-run the cheap checks, and keep backendmtx through the commit
+	mtx_lock(&mtx);
+
+	if (mount_backend_prepare_checks(fs, npath, &mount) != 0) {
+		// The re-run's checks set the errno (same semantics as the first
+		// pass; a racing mutator means we lost)
+		mtx_unlock(&mtx);
+		mtx_unlock(&backendmtx);
+		free(npath);
+		return -1;
+	}
+
+	mtx_unlock(&mtx);
+
+	if (mount->mount(npath) != 0) {
+		// Backend mount failed: report the backend's errno, or a generic
+		// I/O error if it did not set one
+		if (errno == 0) {
+			errno = EIO;
+		}
+
+		free(npath);
+		mtx_unlock(&backendmtx);
+		return -1;
+	}
+
+    // ---- Phase 3: commit (table update under the hot-path mutex) ----
+	mtx_lock(&mtx);
+	if (!(mount->fpath = strdup(npath))) {
+		// The backend is already live: undo it, no half-registered mount
+		// point (the table stays as it was)
+		mtx_unlock(&mtx);
+		if (mount->umount) {
+			mount->umount(npath);
+		}
+		mtx_unlock(&backendmtx);
+		free(npath);
+		errno = ENOMEM;
+		return -1;
+	}
+
+	mount->mounted = 1;
+
+	mtx_unlock(&mtx);
+	mtx_unlock(&backendmtx);
+
+	free(npath);
+
+	return 0;
+}
+
+// (Lua-RTOS) See the mount-locking note in notes/design-flaws.md: umount
+// shares mount()'s three-phase prepare / backend / commit structure, with
+// the backend call under backendmtx only.
+static int umount_prepare_checks(const char *npath, struct mount_pt **mountp) {
+    // Caller holds mtx
+    if (!(*mountp = mount_get_mount_point_for_path(npath))) {
         errno = EINVAL;
         return -1;
     }
 
-	free(npath);
+    if ((strcmp(npath, "/") == 0) && (mount_num() > 1)) {
+        // If path is the root folder, check that no other file systems are mounted
+        errno = EPERM;
+        return -1;
+    }
 
-	mtx_unlock(&mtx);
+    if (!(*mountp)->mounted) {
+        errno = EBUSY;
+        return -1;
+    }
 
-	return 0;
+    if (!(*mountp)->umount) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    return 0;
 }
 
 int umount(const char *target) {
@@ -788,61 +873,49 @@ int umount(const char *target) {
         return -1;
     }
 
-    if (!(mount = mount_get_mount_point_for_path(npath))) {
-    		free(npath);
-
-    		mtx_unlock(&mtx);
-
-    		errno = EINVAL;
-    		return -1;
+    if (umount_prepare_checks(npath, &mount) != 0) {
+        free(npath);
+        mtx_unlock(&mtx);
+        return -1;
     }
-
-    if ((strcmp(npath, "/") == 0) && (mount_num() > 1)) {
-		// If path is the root folder, check that no other file systems are mounted
-		free(npath);
-		mtx_unlock(&mtx);
-		errno = EPERM;
-		return -1;
-    }
-
-    if (mount->mounted) {
-    		if (mount->umount) {
-        		// Backend must succeed: only then is the mount point
-        		// released. On failure it has left the file system in place.
-        		if (mount->umount(npath) != 0) {
-            		if (errno == 0) {
-                		errno = EIO;
-            		}
-
-            		free(npath);
-            		mtx_unlock(&mtx);
-            		return -1;
-        		}
-
-        		mount->mounted = 0;
-
-        		free(mount->fpath);
-        		mount->fpath = NULL;
-    		} else {
-        		free(npath);
-
-        		mtx_unlock(&mtx);
-
-        		errno = EINVAL;
-    			return -1;
-    		}
-    } else {
-		free(npath);
-
-		mtx_unlock(&mtx);
-
-		errno = EBUSY;
-		return -1;
-    }
-
-	free(npath);
 
 	mtx_unlock(&mtx);
+
+	mtx_lock(&backendmtx);
+
+	// The table may have changed while we were not holding backendmtx:
+	// re-run the checks with backendmtx held through the commit
+	mtx_lock(&mtx);
+	if (umount_prepare_checks(npath, &mount) != 0) {
+		mtx_unlock(&mtx);
+		mtx_unlock(&backendmtx);
+		free(npath);
+		return -1;
+	}
+	mtx_unlock(&mtx);
+
+	// Backend must succeed: only then is the mount point released. On
+	// failure it has left the file system in place.
+	if (mount->umount(npath) != 0) {
+		if (errno == 0) {
+			errno = EIO;
+		}
+
+		free(npath);
+		mtx_unlock(&backendmtx);
+		return -1;
+	}
+
+	mtx_lock(&mtx);
+	mount->mounted = 0;
+
+	free(mount->fpath);
+	mount->fpath = NULL;
+	mtx_unlock(&mtx);
+
+	mtx_unlock(&backendmtx);
+
+	free(npath);
 
 	return 0;
 }
