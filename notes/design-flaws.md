@@ -584,6 +584,30 @@ by `clock()` — process CPU time, not wall time (`telnetsrv.c:183,218-227`).
 Each recorded PLAN.md "wait/lock never released" incident is this pattern with
 a different name.
 
+**Fixed (F15, PLAN.md):** the rule: no blocking wait on a Lua thread, or
+while holding a driver mutex, defaults to forever; each wait class gets a
+Kconfig constant, and a timed-out wait reports an error and releases
+everything it holds before returning; inactivity detection uses wall time
+(gettimeofday), never `clock()` (process CPU time). The knobs live in a
+Lua/Tuning timeouts block: NET_LOOKUP_TIMEOUT_MS (15 s), HTTP_CONNECT_
+TIMEOUT_MS (10 s), LORA_JOIN/TX_TIMEOUT_S (30 s), STEPPER_MOVE_TIMEOUT_S
+(60 s), HTTP_SERVER_SOCKET_TIMEOUT_S (60 s).
+
+- lora: the setup/join/tx event waits take the Kconfig bounds; every timeout
+  unlocks `lora_mtx` and returns the new LORA_ERR_TIMED_OUT error.
+- stepper: the synchronous move wait is bounded by the motion profile's own
+  computed total time (slowest started unit) plus the margin; on timeout the
+  stale active bits are cleared and the wait returns. Stepper's audit
+  correction: the wait was already outside the mutex (stepper_start unlocks
+  before waiting — a prior pass).
+- net_lookup: one overall wall-clock budget replaces the fixed retry count;
+  net_http: non-blocking connect + bounded select per candidate address.
+  Residual: SSL_connect has no timeout mechanism in this port and remains
+  blocking.
+- telnet autoclose measures wall time; the http server's magic 60 s socket
+  timeouts are Kconfig'd, and each request already had a wall-clock deadline
+  (REQUEST_TIMEOUT_S, prior pass).
+
 ## 16. Sensor property tables are positional — the proven root cause of the wrong-index bug family
 
 Properties have string ids and the framework has `sensor_get_property()`

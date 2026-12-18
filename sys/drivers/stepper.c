@@ -807,6 +807,7 @@ void stepper_start(int mask, uint8_t async) {
     stepper_t *pstepper = stepper;
     int testMask = 0x01;
     uint8_t start_num = 0;
+    float max_motion_s = 0.0f;  // slowest unit's motion duration (seconds)
 
     while (testMask != (1 << (NSTEP - 1))) {
         if (mask & testMask) {
@@ -817,6 +818,14 @@ void stepper_start(int mask, uint8_t async) {
 	                gpio_ll_pin_clr(pstepper->dir_pin);
 	            }
 	            start_num++;
+
+	            // Track the slowest motion among the started units: the
+	            // profile knows its own total time, so the synchronous
+	            // completion wait can be bounded by it plus a margin
+	            // (Kconfig) instead of by forever.
+	            if (pstepper->motion.s_curve.bound.total_t > max_motion_s) {
+	                max_motion_s = pstepper->motion.s_curve.bound.total_t;
+	            }
             } else {
 				// No steps request, so stepper is not required to be started
 				mask &= ~testMask;
@@ -922,8 +931,21 @@ void stepper_start(int mask, uint8_t async) {
 		xTaskNotify(acceleration_profile_task_h, 1, eSetValueWithOverwrite);
 		
 		if (!async) {
-		    // Wait until movements done
-		    xEventGroupWaitBits(move_event_group, mask, pdTRUE, pdTRUE, portMAX_DELAY);
+		    // Wait until movements done, bounded by the slowest motion's own
+		    // computed total time plus the Kconfig margin: a failed or dead
+		    // motion task cannot hang the Lua thread forever
+		    EventBits_t done_mask = xEventGroupWaitBits(move_event_group, mask, pdTRUE, pdTRUE,
+		                                                (uint32_t)(max_motion_s * 1000.0f) + (CONFIG_LUA_RTOS_STEPPER_MOVE_TIMEOUT_S) * 1000 / portTICK_PERIOD_MS);
+		    if ((done_mask & mask) != mask) {
+		        syslog(LOG_ERR, "stepper: motion did not complete within its profile time plus margin (mask 0x%x, done 0x%x)", mask, (unsigned)done_mask);
+
+		        // The motion is abandoned: clear the active bits so a later
+                // start is not blocked by a stale mask. The acceleration
+                // task may still be running; its completion sets the group
+                // bits, which the next start clears before its wait.
+                atomic_fetch_and(&active_mask, ~mask);
+                return;
+		    }
 		    
 		    // Update active steppers, none active
 		    atomic_store(&pstepper->rmt_data_tail, 0);		

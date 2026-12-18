@@ -59,6 +59,7 @@ typedef enum {
 #define LORA_ERR_NOT_ALLOWED                        (DRIVER_EXCEPTION_BASE(LORA_DRIVER_ID) | 12)
 #define LORA_ERR_INVALID_FREQ                       (DRIVER_EXCEPTION_BASE(LORA_DRIVER_ID) | 13)
 #define LORA_ERR_TX_REJECTED                        (DRIVER_EXCEPTION_BASE(LORA_DRIVER_ID) | 14)
+#define LORA_ERR_TIMED_OUT                          (DRIVER_EXCEPTION_BASE(LORA_DRIVER_ID) | 15)
 
 extern const int lora_errors;
 extern const int lora_error_map;

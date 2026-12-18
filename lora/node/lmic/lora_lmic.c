@@ -65,6 +65,7 @@ DRIVER_REGISTER_BEGIN(LORA,lora, 0,_lora_init,NULL);
 	DRIVER_REGISTER_ERROR(LORA, lora, NotJoined, "not joined", LORA_ERR_NOT_JOINED);
 	DRIVER_REGISTER_ERROR(LORA, lora, NotSetup, "not setup", LORA_ERR_NOT_SETUP);
 	DRIVER_REGISTER_ERROR(LORA, lora, NotEnoughtMemory, "not enough memory", LORA_ERR_NO_MEM);
+	DRIVER_REGISTER_ERROR(LORA, lora, TimedOut, "timed out", LORA_ERR_TIMED_OUT);
 	DRIVER_REGISTER_ERROR(LORA, lora, CannotSetup, "can't setup", LORA_ERR_CANT_SETUP);
 	DRIVER_REGISTER_ERROR(LORA, lora, TransmissionFail, "transmission fail ack not received", LORA_ERR_TRANSMISSION_FAIL_ACK_NOT_RECEIVED);
 	DRIVER_REGISTER_ERROR(LORA, lora, InvalidArgument, "invalid argument", LORA_ERR_INVALID_ARGUMENT);
@@ -380,8 +381,15 @@ driver_error_t *lora_setup(int band) {
 			// Set first callback, for init lora stack
 			os_setCallback(&initjob, lora_init);
 
-			// Wait for stack initialization
-		    xEventGroupWaitBits(loraEvent, evLORA_INITED, pdTRUE, pdFALSE, portMAX_DELAY);
+			// Wait for stack initialization, bounded by the join
+			// timeout: a dead or hung LMIC task must release lora_mtx
+		    EventBits_t inited = xEventGroupWaitBits(loraEvent, evLORA_INITED, pdTRUE, pdFALSE,
+		                                             (CONFIG_LUA_RTOS_LORA_JOIN_TIMEOUT_S) * 1000 / portTICK_PERIOD_MS);
+		    if (!(inited & evLORA_INITED)) {
+		        setup = 0;
+		        mtx_unlock(&lora_mtx);
+		        return driver_error(LORA_DRIVER, LORA_ERR_TIMED_OUT, "stack initialization did not complete");
+		    }
 		} else {
 			setup = 0;
 
@@ -598,8 +606,15 @@ driver_error_t *lora_join() {
     // Do join
 	hal_lmic_join();
 
-	// Wait for one of the expected events
-    EventBits_t uxBits = xEventGroupWaitBits(loraEvent, evLORA_JOINED | evLORA_JOIN_DENIED, pdTRUE, pdFALSE, portMAX_DELAY);
+	// Wait for one of the expected events, bounded by the join timeout: a
+	// dead or hung LMIC task must release lora_mtx
+    EventBits_t uxBits = xEventGroupWaitBits(loraEvent, evLORA_JOINED | evLORA_JOIN_DENIED, pdTRUE, pdFALSE,
+                                             (CONFIG_LUA_RTOS_LORA_JOIN_TIMEOUT_S) * 1000 / portTICK_PERIOD_MS);
+    if (!(uxBits & (evLORA_JOINED | evLORA_JOIN_DENIED))) {
+	    mtx_unlock(&lora_mtx);
+		return driver_error(LORA_DRIVER, LORA_ERR_TIMED_OUT, "join did not complete");
+    }
+
     if (uxBits & (evLORA_JOINED)) {
 	    mtx_unlock(&lora_mtx);   
 		return NULL;
@@ -673,8 +688,15 @@ driver_error_t *lora_tx(int cnf, int port, const char *data) {
 	// Send
 	hal_lmic_tx(port, payload, payload_len, cnf);
 
-	// Wait for one of the expected events
-    EventBits_t uxBits = xEventGroupWaitBits(loraEvent, evLORA_TX_COMPLETE | evLORA_ACK_NOT_RECEIVED | evLORA_TX_REJECTED, pdTRUE, pdFALSE, portMAX_DELAY);
+	// Wait for one of the expected events, bounded by the tx timeout: a
+	// dead or hung LMIC task must release lora_mtx
+    EventBits_t uxBits = xEventGroupWaitBits(loraEvent, evLORA_TX_COMPLETE | evLORA_ACK_NOT_RECEIVED | evLORA_TX_REJECTED, pdTRUE, pdFALSE,
+                                             (CONFIG_LUA_RTOS_LORA_TX_TIMEOUT_S) * 1000 / portTICK_PERIOD_MS);
+    if (!(uxBits & (evLORA_TX_COMPLETE | evLORA_ACK_NOT_RECEIVED | evLORA_TX_REJECTED))) {
+        mtx_unlock(&lora_mtx);
+        return driver_error(LORA_DRIVER, LORA_ERR_TIMED_OUT, "transmission did not complete");
+    }
+
     if (uxBits & (evLORA_TX_REJECTED)) {
         mtx_unlock(&lora_mtx);
         return driver_error(LORA_DRIVER, LORA_ERR_TX_REJECTED, NULL);

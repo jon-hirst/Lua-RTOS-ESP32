@@ -73,6 +73,7 @@
 #include <stdio.h>
 #include <errno.h>
 #include <string.h>
+#include <sys/time.h>
 
 #include <sys/status.h>
 #include <sys/delay.h>
@@ -311,11 +312,31 @@ driver_error_t *net_check_connectivity() {
     return NULL;
 }
 
+// The whole lookup — network wait plus every retry — runs under one
+// overall budget (Kconfig): the retry loop used to re-run a full network
+// wait per retry, so a dead network tied the Lua thread up for minutes.
+static int net_lookup_budget_spent(struct timeval *budget_start, int64_t budget_us) {
+    struct timeval now;
+    gettimeofday(&now, NULL);
+
+    int64_t elapsed_us = (int64_t)now.tv_sec * 1000000 + now.tv_usec
+                         - ((int64_t)budget_start->tv_sec * 1000000 + (int64_t)budget_start->tv_usec);
+
+    return (elapsed_us >= budget_us);
+}
+
 driver_error_t *net_lookup(const char *name, int port, struct sockaddr_in *address) {
     int rc = 0;
-    int lookup_retries = 0;
+
+    struct timeval budget_start;
+    gettimeofday(&budget_start, NULL);
+    int64_t budget_us = (int64_t)CONFIG_LUA_RTOS_NET_LOOKUP_TIMEOUT_MS * 1000;
 
 retry:
+    if (net_lookup_budget_spent(&budget_start, budget_us)) {
+        return driver_error(NET_DRIVER, NET_ERR_NAME_CANNOT_BE_RESOLVED, "lookup timed out");
+    }
+
     if (!wait_for_network(20000)) {
         return driver_error(NET_DRIVER, NET_ERR_NOT_AVAILABLE,NULL);
     }
@@ -348,8 +369,9 @@ retry:
 
         freeaddrinfo(result);
     } else {
-        lookup_retries++;
-        if (lookup_retries < 4) {
+        // Bounds are checked against the overall budget, not an attempt
+        // count: retries continue only while the budget allows
+        if (!net_lookup_budget_spent(&budget_start, budget_us)) {
             vTaskDelay(500 / portTICK_PERIOD_MS);
             goto retry;
         }

@@ -1532,8 +1532,9 @@ static void *http_thread(void *arg) {
 			so_linger.l_linger = 2;
 			setsockopt(client, SOL_SOCKET, SO_LINGER, &so_linger, sizeof(so_linger));
 
-			// Set a timeout for send / receive
-			struct timeval timeout = {60L, 0L}; /* 1 minute to send all data */
+			// Set a timeout for send / receive (Kconfig; each request
+			// additionally has its own wall-clock deadline)
+			struct timeval timeout = {(long)CONFIG_LUA_RTOS_HTTP_SERVER_SOCKET_TIMEOUT_S, 0L};
 			setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 			setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
 

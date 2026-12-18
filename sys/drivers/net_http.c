@@ -47,6 +47,11 @@
 #include <stdio.h>
 #include <errno.h>
 #include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 
 #include <sys/syslog.h>
 
@@ -100,6 +105,39 @@ static int net_http_read_chunk(net_http_client_t *client, uint8_t *buffer, size_
     return SSL_read(client->ssl, buffer, len);
 }
 
+// The connect timeout (Kconfig): the old connect() blocked forever on a
+// dead route, with only the receive timeout set. Each candidate address
+// gets a non-blocking connect plus a bounded select.
+static int net_http_connect(int socket, const struct sockaddr *addr, socklen_t addrlen) {
+    int flags = fcntl(socket, F_GETFL, 0);
+    if (flags < 0) return 0;
+    if (fcntl(socket, F_SETFL, flags | O_NONBLOCK) < 0) return 0;
+
+    int rc = connect(socket, addr, addrlen);
+    if (rc < 0 && errno != EINPROGRESS) return 0;
+    if (rc == 0) goto restored;
+
+    struct timeval to = {
+        .tv_sec = CONFIG_LUA_RTOS_HTTP_CONNECT_TIMEOUT_MS / 1000,
+        .tv_usec = (CONFIG_LUA_RTOS_HTTP_CONNECT_TIMEOUT_MS % 1000) * 1000,
+    };
+    fd_set wfds;
+    FD_ZERO(&wfds);
+    FD_SET(socket, &wfds);
+
+    if (select(socket + 1, NULL, &wfds, NULL, &to) <= 0) return 0;
+
+    int val = 0;
+    socklen_t vlen = sizeof(val);
+    if (getsockopt(socket, SOL_SOCKET, SO_ERROR, &val, &vlen) < 0 || val != 0) return 0;
+
+restored:
+    // Back to blocking mode for the rest of the session
+    fcntl(socket, F_SETFL, flags);
+
+    return 1;
+}
+
 driver_error_t *net_http_create_client(const char *server, const char *port, net_http_client_t *client) {
     struct addrinfo hints;
     struct addrinfo *result, *rp;
@@ -122,7 +160,7 @@ driver_error_t *net_http_create_client(const char *server, const char *port, net
             continue;
         }
 
-        if (!connect(client->socket, rp->ai_addr, rp->ai_addrlen)) {
+        if (net_http_connect(client->socket, rp->ai_addr, rp->ai_addrlen)) {
             connected = 1;
             break;
         }

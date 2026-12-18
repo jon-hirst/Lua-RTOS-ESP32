@@ -1576,6 +1576,59 @@ menu "Lua RTOS"
                to disable the timeout (scripts run until interrupted with Ctrl-C or reset).
                This timeout also covers boot scripts (system.lua, autorun.lua).
 
+         config LUA_RTOS_NET_LOOKUP_TIMEOUT_MS
+            int "Name lookup timeout (ms)"
+            range 1000 60000
+            default 15000
+            help
+               Total budget for a net.lookup / any getaddrinfo-driven name
+               resolution on the Lua thread: the network wait plus all
+               resolution retries. The wait errors out when the budget is
+               spent.
+
+         config LUA_RTOS_HTTP_CONNECT_TIMEOUT_MS
+            int "HTTP client connect timeout (ms)"
+            range 1000 60000
+            default 10000
+            help
+               Bound for each connect() the HTTP client performs per
+               candidate address (implemented with a non-blocking connect
+               plus select, so a dead route cannot hang the Lua thread).
+
+         config LUA_RTOS_LORA_JOIN_TIMEOUT_S
+            int "LoRa join timeout (seconds)"
+            range 5 600
+            default 30
+            help
+               Bound for the LoRa stack-initialization and join waits while
+               the driver mutex is held. A timeout releases the mutex and
+               errors.
+
+         config LUA_RTOS_LORA_TX_TIMEOUT_S
+            int "LoRa transmission timeout (seconds)"
+            range 5 600
+            default 30
+            help
+               Bound for the LoRa tx-completion wait while the driver mutex
+               is held. A timeout releases the mutex and errors.
+
+         config LUA_RTOS_STEPPER_MOVE_TIMEOUT_S
+            int "Stepper sync move margin (seconds)"
+            range 5 600
+            default 60
+            help
+               The synchronous move-completion wait is bounded by the
+               motion profile's own computed total time plus this margin.
+
+         config LUA_RTOS_HTTP_SERVER_SOCKET_TIMEOUT_S
+            int "HTTP server socket I/O timeout (seconds)"
+            range 5 600
+            default 60
+            help
+               SO_RCVTIMEO / SO_SNDTIMEO applied to each http/https server
+               connection. Each request additionally has its own wall-clock
+               deadline (REQUEST_TIMEOUT_S in http/httpsrv.c).
+
          config LUA_RTOS_LUA_USE_LOCKS
             bool "Use locks when the program enters the Lua core"
             default y

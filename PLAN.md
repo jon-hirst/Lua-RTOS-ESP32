@@ -4852,10 +4852,118 @@ or a stalled pending write). No flaw-number tags in the touched source
 comments (per request for F11/F13; kept clean here from the start).
 
 
-TODO: Design flaw F15 — a timeout policy: no blocking primitive defaults to forever
+DONE: Design flaw F15 — a timeout policy: no blocking primitive defaults to forever
 portMAX_DELAY while holding driver mutexes (lora, stepper); unbounded DNS/connect
 on the Lua thread; no connect timeout in net_http; serial HTTP server 60 s per
 connection; telnet inactivity timeout fed by CPU time not wall time (Flaw 15).
+
+The rule, stated once in notes/design-flaws.md Flaw 15: no blocking wait on a
+Lua thread, or while holding a driver mutex, defaults to forever; each wait
+class gets a Kconfig constant, and a timed-out wait reports an error and
+releases everything it holds before returning; inactivity detection uses wall
+time (gettimeofday), never clock() (process CPU time).
+
+Carried out across six steps: six range-checked constants in a Lua/Tuning
+timeouts block (net lookup, http connect, lora join/tx, stepper margin,
+http server socket I/O) (step 1); the lora setup/join/tx event waits bounded
+under lora_mtx with the new LORA_ERR_TIMED_OUT (step 2); the stepper sync
+move wait bounded by the motion profile's own computed total time plus the
+margin, with stale active bits cleared on timeout (step 3); one overall
+wall-clock budget for net_lookup and a non-blocking connect + bounded select
+in net_http (SSL_connect remains blocking — documented residual) (step 4);
+telnet autoclose switched to wall time and the http server socket timeouts
+Kconfig'd (per-request wall-clock deadlines already existed from a prior
+pass) (step 5); the user's idf.py build passed with the new defaults applied,
+design-flaws.md Flaw 15 carries the rule/fixes/residuals/audit corrections
+(stepper wait already outside the mutex; http requests already had their
+wall-clock deadlines from prior passes), and the header closed (step 6).
+
+Note (checked against the current code, 2026-12-18): the stepper's
+move-completion wait already runs outside the mutex (stepper_start unlocks
+before waiting — a prior pass), and the http server already bounds each
+request with a wall-clock deadline (deadline_us + REQUEST_TIMEOUT_S, prior
+passes), so the live defects are: the lora event waits (setup/join/tx) block
+forever while holding lora_mtx; the stepper sync wait bounds by nothing even
+though the motion profile knows its own total time; net_lookup can spend
+minutes (network wait re-run per retry + lwIP DNS timeouts, no total budget);
+net_http's connect() blocks forever (only the receive timeout is set); telnet
+autoclose measures autclose against clock() (process CPU time; sleeps make it
+inaccurate) instead of wall time; and the http server's 60 s socket timeouts
+are a magic number.
+
+DONE: F15 step 1 — state the policy and add the Kconfig timeouts menu (main/Kconfig)
+Carried out. The rule is stated in PLAN.md and will be restated in the
+design-flaws close-out; main/Kconfig gains six knobs in the Lua/Tuning menu:
+CONFIG_LUA_RTOS_NET_LOOKUP_TIMEOUT_MS (15000),
+CONFIG_LUA_RTOS_HTTP_CONNECT_TIMEOUT_MS (10000),
+CONFIG_LUA_RTOS_LORA_JOIN_TIMEOUT_S (30), CONFIG_LUA_RTOS_LORA_TX_TIMEOUT_S
+(30), CONFIG_LUA_RTOS_STEPPER_MOVE_TIMEOUT_S (60),
+CONFIG_LUA_RTOS_HTTP_SERVER_SOCKET_TIMEOUT_S (60), each with a range and its
+class named in the help text.
+
+DONE: F15 step 2 — lora: bounded event waits under lora_mtx (lora/node/lmic/lora_lmic.c, lora/node/lmic/lora.h)
+Carried out. New error LORA_ERR_TIMED_OUT (bit 15, registered as
+"timed out"). The setup (evLORA_INITED), join (evLORA_JOINED|JOIN_DENIED)
+and tx (TX_COMPLETE|ACK_NOT_RECEIVED|TX_REJECTED) event waits all take the
+Kconfig timeout instead of portMAX_DELAY: setup and join share
+CONFIG_LUA_RTOS_LORA_JOIN_TIMEOUT_S, tx uses CONFIG_LUA_RTOS_LORA_TX_
+TIMEOUT_S. Every timeout path unlocks lora_mtx and returns a driver error
+naming what did not complete.
+
+DONE: F15 step 3 — stepper: bound the sync move wait by the motion's own profile (sys/drivers/stepper.c)
+Carried out. stepper_start tracks the slowest started unit's motion total
+time (pstepper->motion.s_curve.bound.total_t) while it walks the units; the
+synchronous (async == 0) completion wait is now bounded by that plus the
+CONFIG_LUA_RTOS_STEPPER_MOVE_TIMEOUT_S margin. On timeout it logs, clears
+the stale active bits so later starts are not blocked, and returns (the
+acceleration task may still be running; its late completion sets group bits
+that the next start clears before its wait). The old wait was already
+outside the mutex, but it had no upper bound and no recovery path.
+The sync (async == 0) completion wait takes the maximum motion total_t over
+the started units plus a Kconfig margin
+(CONFIG_LUA_RTOS_STEPPER_MOVE_TIMEOUT_S); on timeout it returns instead of
+hanging on a dead/failed motion task.
+
+DONE: F15 step 4 — net: bounded lookup and a real connect timeout (sys/drivers/net.c, sys/drivers/net_http.c)
+Carried out. net_lookup: one overall budget
+(CONFIG_LUA_RTOS_NET_LOOKUP_TIMEOUT_MS) enforced by a wall-clock helper
+before each attempt and in place of the fixed retry-count check, so a dead
+network can no longer spend minutes (network wait per retry + DNS
+timeouts). net_http: new net_http_connect() does a non-blocking connect
+plus a bounded select + SO_ERROR check per candidate address
+(CONFIG_LUA_RTOS_HTTP_CONNECT_TIMEOUT_MS) and restores blocking mode for
+the session; the receive timeout already existed. Residual, documented:
+SSL_connect has no timeout mechanism in this port and remains blocking.
+net_lookup: one overall Kconfig budget (CONFIG_LUA_RTOS_NET_LOOKUP_TIMEOUT_MS)
+covering the network wait + all retries, checked with gettimeofday before each
+attempt; net_http: non-blocking connect + select bounded by
+CONFIG_LUA_RTOS_HTTP_CONNECT_TIMEOUT_MS per candidate address (the receive
+timeout already exists); SSL_connect keeps blocking (documented residual).
+
+DONE: F15 step 5 — wall-time inactivity and configurable http socket timeouts (telnet/telnetsrv.c, http/httpsrv.c)
+Carried out. telnet: the autoclose bookkeeping (both the per-activity
+update and the lapse check) switches from clock()/CLOCKS_PER_SEC — process
+CPU time, which an idle connection thread barely accrues — to gettimeofday
+wall seconds. http server: the magic {60} SO_RCVTIMEO/SO_SNDTIMEO pair
+becomes CONFIG_LUA_RTOS_HTTP_SERVER_SOCKET_TIMEOUT_S; the per-request
+wall-clock deadline (REQUEST_TIMEOUT_S) already existed from a prior pass.
+telnet autoclose switches from clock()/CLOCKS_PER_SEC (CPU time) to
+gettimeofday wall time; the http server's 60 s SO_RCVTIMEO/SO_SNDTIMEO pair
+becomes CONFIG_LUA_RTOS_HTTP_SERVER_SOCKET_TIMEOUT_S (default 60).
+
+DONE: F15 step 6 — compile check and close out
+The user ran idf.py build — passed (sdkconfig regenerated with the six new
+default timeouts). F15 header closed. Compile-verified only;
+hardware-exercisable checks: lora.join()/tx() while the LMIC runloop is dead
+(now errors with "timed out" after the Kconfig bound instead of hanging the
+Lua thread with lora_mtx held), a dead-route HTTP connect (errors after the
+connect timeout), a stepper_move whose acceleration task is stopped (sync
+start returns after motion time + margin with the active bits cleared instead
+of hanging), net.lookup against an unresolvable name (bounded by the overall
+budget instead of minutes), a telnet session left idle (autoclosed by wall
+time even while the connection thread was busy on other work), and DNS lookups
+done for each name resolve within budget.
+
 
 TODO: Design flaw F16 — sensor properties resolved by string id, not positional index
 Every driver hardcodes unit->properties[0..3]; ids maintained by hand in three

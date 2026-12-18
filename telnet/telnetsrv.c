@@ -62,6 +62,7 @@
 #include <esp_wifi.h>
 
 #include <time.h>
+#include <sys/time.h>
 #include <stdio.h>
 #include <string.h>
 #include <dirent.h>
@@ -188,7 +189,10 @@ static int process(telnet_request_handle *request) {
   }
 
   request->outbuf = outbuf;
-  clock_t last = clock()/CLOCKS_PER_SEC;
+  // Wall time, not clock(): clock() is this process's CPU time, which a
+  // mostly idle connection thread never accrues, so the "inactivity"
+  // timeout measured real work, not time passing
+  struct timeval last; gettimeofday(&last, NULL);
 
   while(true) {
 
@@ -202,7 +206,7 @@ static int process(telnet_request_handle *request) {
         break; //return
       }
       else {
-        last = clock()/CLOCKS_PER_SEC;
+        gettimeofday(&last, NULL);
 
         // Take the callback pointer and a hold under the guard mutex: the
         // hold makes the callback structure survive a concurrent
@@ -242,8 +246,8 @@ static int process(telnet_request_handle *request) {
       }
     }
     else if (request->config->autoclose) {
-      clock_t now = clock()/CLOCKS_PER_SEC;
-      if (request->config->autoclose < (now - last)) {
+      struct timeval now; gettimeofday(&now, NULL);
+      if (request->config->autoclose < (now.tv_sec - last.tv_sec)) {
         // not received any input, exiting
         syslog(LOG_DEBUG, "telnet: auto-closing connection with %s\n", buffer);
         break;
