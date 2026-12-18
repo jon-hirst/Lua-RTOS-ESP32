@@ -5048,11 +5048,92 @@ and a driver writing the wrong union member surfaces as a type-mismatch
 syslog line at the first get.
 
 
-TODO: Design flaw F17 — unwind-safe gdisplay begin/end (or scope object) with teardown
+DONE: Design flaw F17 — unwind-safe gdisplay begin/end (or scope object) with teardown
 Global uint8_t nesting counter conflated with the display lock; ~25 hand-paired
 begin/end sites; no unwind when a Lua frame is abandoned; end() swallows
 unmatched calls; re-init papers over imbalance; no buffer teardown and re-init
 silently ignores chipset changes (Flaw 17).
+
+The rule, stated once in notes/design-flaws.md Flaw 17: a display batch
+(mutex + begin) is owned by the task that took it; it closes during
+unwinding, never leaks; unmatched begin/end and the nesting counter are loud,
+not silent; buffers have a teardown.
+
+Carried out across five steps: the scope object — batch_owner tracking with
+owner-checked unlock, gdisplay_reclaim(), and a to-be-closed token so that a
+Lua frame abandoned mid-batch releases it during unwinding, with the QR
+function's unlock-skip fixed by a cleanup ladder (step 1); the nesting
+counter widened with loud bounds, unmatched end() warnings, and a loud
+re-init band-aid (step 2); re-init refusing a chipset change with
+GDISPLAY_ERR_CHIPSET_MISMATCH (step 3); display:stop() freeing the frame
+buffer and the driver buffer, with the "no hardware deinit" residual
+documented (step 4); the compile check with one build fix (the batch map
+declared as the project's LUA_REG_TYPE rotable vocabulary instead of
+luaL_Reg) and the second build passing, header closed (step 5). No
+flaw-number tags in the touched source comments.
+
+Note (checked against the current code, 2026-12-18): the Lua module (lua/
+modules/hw/gdisplay.c) contains zero raw begin/end sites — the ~25 hand-paired
+sites are already inside gdisplay.c's internal functions as exactly paired
+calls (set_pixel, clear); the live defects are the QR function's two error
+returns that skip gdisplay_unlock (mutex + nesting leak on an abandoned Lua
+frame), the unmatched-end swallow, the uint8 nesting cap, the nested = 0
+band-aid at re-init, the silent chipset-change acceptance, and the two
+buffers (frame buffer + ll driver buffer) that are never freed.
+
+DONE: F17 step 1 — the scope object: unwinding closes the display batch (gdisplay/gdisplay.c, lua/modules/hw/gdisplay.c)
+Carried out. gdisplay.c tracks `batch_owner` (the task that took the batch,
+set under the mutex); gdisplay_unlock refuses a NULL owner ("display is not
+locked") and a foreign owner; new gdisplay_reclaim() releases the batch only
+when the current task still owns it (explicit unlock first → no-op). The
+Lua binding makes gdisplay:lock() a scope: it takes the lock and leaves a
+to-be-closed userdata (lua_toclose, metatable "gdisplay.batch" with
+__close = gdisplay_reclaim), so an abandoned Lua frame — any error raised
+inside the locked region — releases the batch during unwinding instead of
+longjmping away with the mutex held. The QR function's two unlock-skipping
+error returns are now a cleanup ladder (reclaim + frees before the raise).
+The batch token makes lock() return one value (the token, ignorable in
+Lua).
+
+DONE: F17 step 2 — nesting sanity (gdisplay/gdisplay.c)
+Carried out. The counter is uint16_t; gdisplay_begin logs an error when
+pushed above 0x200 (a healthy batch nests single digits — this is a leak,
+not depth); gdisplay_end with no matching begin logs a warning instead of
+silently returning; the re-init reset logs when it fires (it stays as the
+operational band-aid for pre-fix leaks).
+
+DONE: F17 step 3 — re-init refuses a chipset change (gdisplay/gdisplay.c)
+Carried out. init_chipset is recorded at init; a re-init with a different
+chipset errors with the new GDISPLAY_ERR_CHIPSET_MISMATCH instead of
+silently keeping the old controller (attaching ST7789 to a bus running
+PCD8544). Same-chipset re-init keeps the orientation-update behaviour.
+
+DONE: F17 step 4 — teardown: gdisplay_stop() frees both buffers (gdisplay/gdisplay.c, sys/drivers/dgdisplay.{c,h}, lua/modules/hw/gdisplay.c)
+Carried out. New gdisplay_ll_free_buffer() in the dgdisplay low-level layer
+(all five frame-buffer chipsets allocate their driver buffer through it);
+new gdisplay_stop() logs any leaked nesting (band-aid path from step 2),
+frees the frame buffer and the driver buffer, and clears init/init_chipset;
+the Lua module exposes display:stop(). Residual, documented: the low-level
+layers have no hardware deinit — after a stop, re-init re-attaches the
+peripherals and may fail on drivers whose bus attach is not idempotent
+(then it errors, it does not half-work).
+
+DONE: F17 step 5 — compile check and close out
+The user ran idf.py build — first pass failed on one build error in the new
+Lua batch token (the map was declared as a luaL_Reg[] but luaL_newmetarotable
+consumes the project's rotable vocabulary), fixed by declaring it a
+LUA_REG_TYPE map with LSTRKEY("__close")/LFUNCVAL, second build passed. F17
+header closed. Compile-verified only; hardware-exercisable checks: a Lua
+error raised any time between display:lock() and display:unlock() (the frame
+unwinds through the to-be-closed token, gdisplay_reclaim releases mutex +
+nesting, and the next lock() proceeds instead of deadlocking), the old QR
+function's mid-draw error (now a cleanup ladder), a second gdisplay.init
+with a different chipset (errors with GDISPLAY_ERR_CHIPSET_MISMATCH instead
+of silently keeping the old controller), display:stop() followed by an
+idf.py heap/watermark check (both buffers freed), and a deliberately
+unbalanced begin/end (loud syslog lines). display:lock() now returns one
+value (the ignorable token).
+
 
 TODO: Design flaw F18 — pthread emulation: destroy convention, cancellation, generation-counted thread ids
 pthread_cancel is a stub and stop is raw vTaskDelete (VM freeze if the victim

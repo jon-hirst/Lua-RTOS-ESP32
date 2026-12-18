@@ -657,6 +657,33 @@ exists: frame buffer and driver buffer are allocated once and never freed
 (`gdisplay.c:275-291`, `dgdisplay.c:149-165`), and re-`init` silently ignores
 a chipset change — attaching ST7789 to a bus running PCD8544 keeps PCD8544.
 
+**Fixed (F17, PLAN.md):** the rule: a display batch (mutex + begin) is owned
+by the task that took it; it closes during unwinding, never leaks; unmatched
+begin/end and the nesting counter are loud, not silent; buffers have a
+teardown.
+
+- The Lua binding makes `display:lock()` a scope object: the first error
+  crossing a locked frame closes a to-be-closed token whose `__close` calls
+  `gdisplay_reclaim()` — the abandoned frame can no longer leak a locked
+  display. `gdisplay_unlock` refuses non-owners; the QR function's two
+  unlock-skipping error returns are a cleanup ladder.
+- The nesting counter is uint16_t with a loud bound warning (the old uint8_t
+  wrapped silently at 256); unmatched `end()` warns; the re-init `nested = 0`
+  band-aid fires loudly.
+- Re-init refuses a chipset change (GDISPLAY_ERR_CHIPSET_MISMATCH) instead of
+  silently keeping the old controller.
+- `display:stop()` frees the frame buffer and the driver buffer (one
+  `gdisplay_ll_free_buffer` in the dgdisplay ll layer covers all five
+  frame-buffer chipsets) and clears `init`. Residual: the low-level layers
+  have no hardware deinit — after a stop, re-init may fail on non-idempotent
+  bus attaches (it errors, it does not half-work).
+
+Audit corrections: the Lua module itself contains no raw begin/end sites —
+the ~25 hand-paired pairs live inside gdisplay.c's internal functions as
+exactly paired calls (set_pixel, clear); the live defects were the QR
+unlock-skip, the swallow/cap/paper-over trio, the chipset-change acceptance
+and the never-freed buffers.
+
 ## 18. The pthread emulation lacks a destroy convention, cancellation, and durable thread identity
 
 - `pthread_cancel` is a stub; stop = raw `vTaskDelete` — if the victim holds

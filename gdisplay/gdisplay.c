@@ -55,7 +55,12 @@
 
 #include <pthread.h>
 
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include <sys/syslog.h>
+
 static uint8_t init = 0;
+static uint8_t init_chipset = 0;  // The chipset the display was initialized with
 
 static int cursorx, cursory;
 static uint8_t force_fixed = 0;
@@ -76,7 +81,9 @@ static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
  */
 static uint8_t *buffer = NULL;     // Frame buffer, if used
 static int bbx1, bbx2, bby1, bby2; // Frame buffer bounding box to update
-static uint8_t nested = 0;		   // Display is only updated when nested == 0
+static uint16_t nested = 0;    // Display is only updated when nested == 0
+                               // (uint8_t wrapped silently at 256; see the
+                               // display-batch note in notes/design-flaws.md)
 
 // Supported display devices
 static const gdisplay_t displaydevs[] = {
@@ -234,9 +241,23 @@ driver_error_t *gdisplay_init(uint8_t chipset, uint8_t orient, uint8_t buffered,
 	}
 
 	if (init) {
+		// (Lua-RTOS) A chipset change was silently ignored (the old
+		// controller kept running); refuse it explicitly. Same-chipset
+		// re-init keeps the orientation-update behaviour.
+		if (init_chipset != chipset) {
+			return driver_error(GDISPLAY_DRIVER, GDISPLAY_ERR_CHIPSET_MISMATCH,
+					"chipset changed while a display is already in use");
+		}
+
 		// Flush all
 		if (nested > 0) {
 			gdisplay_update();
+		}
+
+		if (nested > 0) {
+			// The reset below is an operational band-aid for a batch leaked
+			// before the display-batch fix; it is loud now, not silent
+			syslog(LOG_WARNING, "gdisplay: re-init while %d nested batch(es) open (abandoned frame?): they are closed", nested);
 		}
 
 		nested = 0;
@@ -312,6 +333,7 @@ driver_error_t *gdisplay_init(uint8_t chipset, uint8_t orient, uint8_t buffered,
     // Init complete
 	init = 1;
 	type = chipset;
+	init_chipset = chipset;
 
 	return NULL;
 }
@@ -578,14 +600,50 @@ uint8_t gdisplay_is_init() {
 	return init;
 }
 
+driver_error_t *gdisplay_stop() {
+	// Sanity checks
+	if (!init) {
+		return driver_error(GDISPLAY_DRIVER, GDISPLAY_ERR_IS_NOT_SETUP, "init display first");
+	}
+
+	// Unwind any leaked batch (operational band-aid for pre-fix leaks, loud)
+	if (nested > 0) {
+		syslog(LOG_WARNING, "gdisplay: stop while %d nested batch(es) open: they are closed", nested);
+		nested = 0;
+	}
+
+	// Free the frame buffer
+	if (buffer) {
+		free(buffer);
+		buffer = NULL;
+	}
+
+	// Free the chipsets' driver buffer (all chipsets use the same low
+	// level allocator)
+	gdisplay_ll_free_buffer();
+
+	init = 0;
+	init_chipset = 0;
+
+	return NULL;
+}
+
 void gdisplay_begin() {
+	if (nested >= 0x200) {
+		// A healthy batch nests single digits; this is a leak, not depth
+		syslog(LOG_ERR, "gdisplay: nesting counter above %d (unbalanced batch?): %d", 0x200, nested);
+	}
+
 	nested++;
 }
 
 void gdisplay_end() {
 	if (nested == 0) {
+		// (Lua-RTOS) an unmatched end was silent; make the imbalance visible
+		syslog(LOG_WARNING, "gdisplay: end without a matching begin (abandoned batch?)");
 		return;
 	}
+
 	nested--;
 	if (nested == 0) {
 		gdisplay_update();
@@ -777,6 +835,12 @@ driver_error_t *gdisplay_type(int8_t *dtype) {
 	return NULL;
 }
 
+// (Lua-RTOS) See the display-batch note in notes/design-flaws.md: the task
+// that took the batch (mutex + begin) is the only one that may end it, and
+// an abandoned Lua frame closes it through gdisplay_reclaim() (the
+// to-be-closed token in the Lua binding).
+static TaskHandle_t batch_owner = NULL;
+
 driver_error_t *gdisplay_lock() {
 	// Sanity checks
 	if (!init) {
@@ -785,6 +849,8 @@ driver_error_t *gdisplay_lock() {
 
 	pthread_mutex_lock(&mtx);
 	gdisplay_begin();
+
+	batch_owner = xTaskGetCurrentTaskHandle();
 
 	return NULL;
 }
@@ -795,8 +861,30 @@ driver_error_t *gdisplay_unlock() {
 		return driver_error(GDISPLAY_DRIVER, GDISPLAY_ERR_IS_NOT_SETUP, "init display first");
 	}
 
+	if (batch_owner == NULL) {
+		return driver_error(GDISPLAY_DRIVER, GDISPLAY_ERR_NOT_OWNER, "display is not locked");
+	}
+
+	if (batch_owner != xTaskGetCurrentTaskHandle()) {
+		return driver_error(GDISPLAY_DRIVER, GDISPLAY_ERR_NOT_OWNER, "display lock owned by another task");
+	}
+
+	batch_owner = NULL;
 	gdisplay_end();
 	pthread_mutex_unlock(&mtx);
+
+	return NULL;
+}
+
+driver_error_t *gdisplay_reclaim() {
+	// Unwind path for an abandoned Lua frame: release the batch only when
+	// the current task still owns it; an explicit unlock (owner == NULL) is
+	// already done
+	if ((batch_owner != NULL) && (batch_owner == xTaskGetCurrentTaskHandle())) {
+		batch_owner = NULL;
+		gdisplay_end();
+		pthread_mutex_unlock(&mtx);
+	}
 
 	return NULL;
 }

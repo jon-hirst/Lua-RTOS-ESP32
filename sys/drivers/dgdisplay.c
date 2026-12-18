@@ -164,6 +164,19 @@ uint8_t *gdisplay_ll_allocate_buffer(uint32_t size) {
 	return buff;
 }
 
+// (Lua-RTOS) See the display-batch note in notes/design-flaws.md: all
+// frame-buffer chipsets allocate their driver buffer through
+// gdisplay_ll_allocate_buffer, so one free covers every chipset's buffer.
+void gdisplay_ll_free_buffer() {
+	if (buff) {
+		free(buff);
+		buff = NULL;
+	}
+	buff_size = 0;
+
+	gdisplay_ll_invalidate_buffer();
+}
+
 uint8_t *gdisplay_ll_get_buffer() {
 	return buff;
 }

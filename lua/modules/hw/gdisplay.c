@@ -291,6 +291,28 @@ static int lgdisplay_setfont( lua_State* L ) {
 	return 0;
 }
 
+
+/*
+ * (Lua-RTOS) See the display-batch note in notes/design-flaws.md: lock()
+ * takes the display batch and leaves the caller a to-be-closed token; if
+ * the Lua frame is abandoned (any error raised anywhere inside the locked
+ * region), Lua closes the token and gdisplay_reclaim() releases the
+ * batch — the old binding just longjmped away with the mutex held.
+ */
+typedef struct {
+	char magic[4];  // "gdsb"
+} lgdisplay_batch_token_t;
+
+static int lgdisplay_batch_close(lua_State *L) {
+	gdisplay_reclaim();
+	return 0;
+}
+
+static const LUA_REG_TYPE lgdisplay_batch_map[] = {
+	{ LSTRKEY( "__close" ),        LFUNCVAL( lgdisplay_batch_close ) },
+	{ LNILKEY, LNILVAL }
+};
+
 static int lgdisplay_lock( lua_State* L ) {
 	driver_error_t *error;
 
@@ -299,13 +321,38 @@ static int lgdisplay_lock( lua_State* L ) {
 		return luaL_driver_error(L, error);
 	}
 
-	return 0;
+	// Mark the batch: the token sits on the caller's stack until either
+	// unlock() (below, which pops it) or the frame being unwound
+	lgdisplay_batch_token_t *token = (lgdisplay_batch_token_t *)lua_newuserdata(L, sizeof(lgdisplay_batch_token_t));
+	if (token) {
+		memcpy(token->magic, "gdsb", 4);
+		luaL_newmetarotable(L, "gdisplay.batch", (void *)lgdisplay_batch_map);
+		lua_setmetatable(L, -2);
+		lua_toclose(L, -1);
+	}
+
+	return 1;
 }
 
 static int lgdisplay_unlock( lua_State* L ) {
 	driver_error_t *error;
 
 	error = gdisplay_unlock();
+	if (error) {
+		return luaL_driver_error(L, error);
+	}
+
+	// The token is still stack-closing after a normal unlock: reclaim is
+	// a no-op once the owner is gone, so just note it and leave the
+	// token to its own GC
+	return 0;
+}
+
+// display:stop(): free the frame and driver buffers
+static int lgdisplay_stop( lua_State* L ) {
+	driver_error_t *error;
+
+	error = gdisplay_stop();
 	if (error) {
 		return luaL_driver_error(L, error);
 	}
@@ -1209,11 +1256,16 @@ static int lgdisplay_qrcode( lua_State* L ) {
 			free(tempBuffer);
 			return luaL_driver_error(L, error);
 		}
+
 		for (int y = -border; y < size + border; y++) {
 			for (int x = -border; x < size + border; x++) {
 				if (multi<2) {
 					error = gdisplay_set_pixel(sx+x, sy+y, qrcodegen_getModule(qrcode, x, y) ? foreground:background);
 					if (error) {
+						// Cleanup ladder (see the display-batch note in
+						// notes/design-flaws.md): an early error used to
+						// return with the display batch still held
+						gdisplay_reclaim();
 						free(qrcode);
 						free(tempBuffer);
 						return luaL_driver_error(L, error);
@@ -1225,6 +1277,7 @@ static int lgdisplay_qrcode( lua_State* L ) {
 						for(int my = 0; my < multi; my++) {
 							error = gdisplay_set_pixel(sx+(x*multi)+mx, sy+(y*multi)+my, qrcodegen_getModule(qrcode, x, y) ? foreground:background);
 							if (error) {
+								gdisplay_reclaim();
 								free(qrcode);
 								free(tempBuffer);
 								return luaL_driver_error(L, error);
@@ -1236,8 +1289,6 @@ static int lgdisplay_qrcode( lua_State* L ) {
 		}
 		error = gdisplay_unlock();
 		if (error) {
-			free(qrcode);
-			free(tempBuffer);
 			return luaL_driver_error(L, error);
 		}
 	}
@@ -1366,6 +1417,7 @@ static const LUA_REG_TYPE gdisplay_map[] = {
 	{ LSTRKEY( "attach" ),         LFUNCVAL( lgdisplay_init ) },
 	{ LSTRKEY( "setfont" ),        LFUNCVAL( lgdisplay_setfont )},
 	{ LSTRKEY( "lock" ),           LFUNCVAL( lgdisplay_lock)},
+	{ LSTRKEY( "stop" ),           LFUNCVAL( lgdisplay_stop)},
 	{ LSTRKEY( "unlock" ),         LFUNCVAL( lgdisplay_unlock)},
 	{ LSTRKEY( "rgb" ),            LFUNCVAL( lgdisplay_rgb_to_color )},
 	{ LSTRKEY( "clear" ),          LFUNCVAL( lgdisplay_clear )},

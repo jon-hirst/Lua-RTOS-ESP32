@@ -179,6 +179,10 @@ typedef struct {
 	driver_error_t *(*init)(uint8_t, uint8_t, uint8_t);
 } gdisplay_t;
 
+// (Lua-RTOS) See the display-batch note in notes/design-flaws.md
+driver_error_t *gdisplay_reclaim(void);
+driver_error_t *gdisplay_stop(void);
+
 //  Driver errors
 #define  GDISPLAY_ERR_INVALID_CHIPSET             (DRIVER_EXCEPTION_BASE(GDISPLAY_DRIVER_ID) |  0)
 #define  GDISPLAY_ERR_INVALID_COLOR               (DRIVER_EXCEPTION_BASE(GDISPLAY_DRIVER_ID) |  1)
@@ -197,6 +201,8 @@ typedef struct {
 #define  GDISPLAY_ERR_TOUCH_NOT_SUPPORTED         (DRIVER_EXCEPTION_BASE(GDISPLAY_DRIVER_ID) |  14)
 #define  GDISPLAY_ERR_CANNOT_SETUP                (DRIVER_EXCEPTION_BASE(GDISPLAY_DRIVER_ID) |  15)
 #define  GDISPLAY_ERR_QR_ENCODING_ERROR           (DRIVER_EXCEPTION_BASE(GDISPLAY_DRIVER_ID) |  16)
+#define  GDISPLAY_ERR_CHIPSET_MISMATCH             (DRIVER_EXCEPTION_BASE(GDISPLAY_DRIVER_ID) |  17)
+#define  GDISPLAY_ERR_NOT_OWNER                    (DRIVER_EXCEPTION_BASE(GDISPLAY_DRIVER_ID) |  18)
 
 extern const int gdisplay_errors;
 extern const int gdisplay_error_map;
