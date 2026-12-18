@@ -88,7 +88,10 @@ static int lsound_attach(lua_State* L) {
 	}
 
 	// Set default time signature
-	sound_music_time_signature(4, 4, 120);
+	// (Lua-RTOS) See the per-call-state note in notes/design-flaws.md:
+	// the music context is initialised only if unset, so attaching a
+	// second buzzer stops silently retiming the first
+	sound_music_time_signature_default();
 
     luaL_getmetatable(L, "sound.device");
     lua_setmetatable(L, -2);

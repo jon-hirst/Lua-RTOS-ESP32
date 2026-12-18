@@ -50,6 +50,12 @@
 #include "driver.h"
 
 void sound_music_time_signature(int upper, int lower, int bps);
+
+// (Lua-RTOS) Initialise the music context to 4/4 @ 120 only if unset:
+// the time signature is a global tempo, not per-device state, so
+// attaching another buzzer must not retime the first (see the
+// per-call-state note in notes/design-flaws.md).
+void sound_music_time_signature_default(void);
 driver_error_t *sound_music_note(char *note, int octave, tone_gen_device_h_t *h);
 driver_error_t *sound_music_tone(int frequency, int duration, tone_gen_device_h_t *h);
 driver_error_t *sound_music_silence(char *duration, tone_gen_device_h_t *h);

@@ -56,6 +56,7 @@
 #include <sys/stat.h>
 #include <sys/status.h>
 #include <sys/delay.h>
+#include <pthread.h>
 #include "sys.h"
 #include <sys/syslog.h>
 
@@ -67,6 +68,21 @@ DRIVER_REGISTER_END(RCSWITCH,rcswitch,0,NULL,NULL);
 static uint8_t rcswitch_initialized = 0;
 static uint8_t volatile listen_shutdown = 0;
 static lua_callback_t *receive_callback = NULL;
+
+/*
+ * (Lua-RTOS) See the per-call-state note in notes/design-flaws.md: the
+ * receiver is one global object, and the callback pointer has exactly one
+ * async owner (the listen setup) plus running users (the listen thread).
+ * - receive_cb_mtx guards every read and exchange of receive_callback; a
+ *   running invocation takes a luaS_callback hold and drops it after the
+ *   call, so a new listen destroys nothing under a running callback.
+ * - listen_active refuses a second async listen (the old code spawned
+ *   another thread polling the same receiver and overwrote the callback
+ *   ref). The blocking listen mode intentionally stops an async thread
+ *   first (the user is re-purposing the single receiver), unchanged.
+ */
+static pthread_mutex_t receive_cb_mtx = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t listen_active = 0;
 
 static void ensure_initialized() {
 	if (rcswitch_initialized == 0) {
@@ -114,17 +130,27 @@ static void *rcswitch_listen_thread(void *arg) {
                        RCSwitch_getReceivedValue(), RCSwitch_getReceivedBitlength(), 
                        RCSwitch_getReceivedProtocol(), RCSwitch_getReceivedDelay() );
 
-      if (receive_callback != NULL) {
-        // Entry under the VM lock; the receive_callback overwrite race
-        // on a second listen (F23) is a separate flaw.
-        luaS_callback_lock(receive_callback);
-        lua_State *state = luaS_callback_state(receive_callback);
+      // Take the callback and a hold under the guard mutex, run the
+      // invocation on the held pointer, drop the hold after (the whole
+      // entry — pushes, call — under the VM lock; a busy session just
+      // queues behind it)
+      pthread_mutex_lock(&receive_cb_mtx);
+      lua_callback_t *cb = receive_callback;
+      if (cb != NULL) {
+        luaS_callback_hold(cb);
+      }
+      pthread_mutex_unlock(&receive_cb_mtx);
+
+      if (cb != NULL) {
+        luaS_callback_lock(cb);
+        lua_State *state = luaS_callback_state(cb);
         lua_pushinteger(state, RCSwitch_getReceivedValue());
         lua_pushinteger(state, RCSwitch_getReceivedBitlength());
         lua_pushinteger(state, RCSwitch_getReceivedProtocol());
         lua_pushinteger(state, RCSwitch_getReceivedDelay());
-        luaS_callback_call(receive_callback, 4);
-        luaS_callback_unlock(receive_callback);
+        luaS_callback_call(cb, 4);
+        luaS_callback_unlock(cb);
+        luaS_callback_destroy(cb);
       }
       else {
         syslog(LOG_ERR, "rcswitch: cannot call lua, callback is empty");
@@ -145,9 +171,17 @@ int rcswitch_listen(lua_State *L) {
 
   if (millis == 0 && lua_gettop(L) > 2) {
 
+    if (listen_active) {
+      return luaL_driver_error(L, driver_error(RCSWITCH_DRIVER, LUA_RCSWITCH_ERR_CANT_START_THREAD,
+              "already listening, cancel first"));
+    }
+
+    pthread_mutex_lock(&receive_cb_mtx);
     rcswitch_clear_callback(L);
     luaL_checktype(L, 3, LUA_TFUNCTION);
     receive_callback = luaS_callback_create(L, 3);
+    listen_active = 1;
+    pthread_mutex_unlock(&receive_cb_mtx);
 
     pthread_t thread_listen;
     pthread_attr_t attr;
@@ -183,8 +217,16 @@ int rcswitch_listen(lua_State *L) {
   }
   else {
 
+    // The blocking mode re-purposes the single receiver: stop an async
+    // listen thread and release its owner state, with the callback
+    // exchange inside the guard mutex (the running thread may hold it for
+    // one more invocation, which survives the hold)
     listen_shutdown = 1;
     usleep(1000); // 1ms
+
+    pthread_mutex_lock(&receive_cb_mtx);
+    listen_active = 0;
+    pthread_mutex_unlock(&receive_cb_mtx);
 
     ensure_initialized();
     RCSwitch_enableReceive(pin); // rxPin
@@ -214,7 +256,10 @@ int rcswitch_listen(lua_State *L) {
 }
 
 void rcswitch_destroy(lua_State *L) {
+	pthread_mutex_lock(&receive_cb_mtx);
+	listen_active = 0;
 	rcswitch_clear_callback(L);
+	pthread_mutex_unlock(&receive_cb_mtx);
 	if (rcswitch_initialized != 0) {
 		listen_shutdown = 1;
 		usleep(1000); // 1ms

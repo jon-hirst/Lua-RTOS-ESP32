@@ -5547,10 +5547,81 @@ with out-of-window coordinates (clipped, not dropped), and a display stop
 leaving a channel configured (syslog).
 
 
-TODO: Design flaw F23 — no per-call state in file statics without an owner
+DONE: Design flaw F23 — no per-call state in file statics without an owner
 bmp.c static palette double-frees; tone_dac re-setup frees the handle Lua still
 holds (UAF); sound whole_duration global retimed by a second buzzer; rc-switch
 single global receiver multiplexed by argument-value call modes (Flaw 23).
+
+The rule, stated once in notes/design-flaws.md Flaw 23: per-call state lives
+in automatic storage owned by the call, or in a device object with one
+owner; a file static may only hold state with exactly one writer and one
+lifecycle.
+
+Carried out across five steps: bmp's palette as per-call state, freed on
+every exit path, with ncolours clamped and the 8-bit index masked
+(step 1); tone channels with one owner — re-setup of an owned DAC channel
+refuses instead of freeing under the old owner, PWM already refusing via
+the F22 fix (step 2); the music context initialised only if unset, so a
+second attach stops silently retiming the first while an explicit
+timesignature call still sets it (step 3); rc-switch's guard mutex owning
+the callback exchange, hold-protected invocations, a refused second async
+listen, and owner-state release on the blocking mode and destroy (step 4);
+the compile check — its first pass caught the two scope errors in the new
+bmp code, fixed by adding <syslog.h> and hoisting `colours`, the second
+build passing, and the header closed (step 5). No flaw-number tags in the
+touched source comments.
+
+DONE: F23 step 1 — the rule, and bmp.c's palette as per-call state (gdisplay/image/bmp.c)
+Carried out. The rule, stated at the site: per-call state lives in
+automatic storage owned by the call, or by a device object with one owner;
+a file static may only hold state with exactly one writer and one
+lifecycle. The palette is now a local of the load function, freed on every
+exit path (including the previously leaky "image out of screen" return)
+and on the shared success exit; ncolours is clamped to 256 (lying files
+syslog a warning) and the 8-bit pixel index is masked to the palette the
+file actually carries, ending the out-of-bounds read.
+
+DONE: F23 step 2 — tone channels get one owner (sound/tone_dac.c, sound/tone_pwm.c)
+Carried out. tone_dac_setup refuses a channel already owned by an attached
+sound device instead of freeing it under the old owner (the
+two-non-owning-copies UAF: the previous Lua sound object kept a dangling
+handle and its later detach/gc would double-free). tone_pwm channels
+already refuse through pwm_setup (F22's no-free-channel fix) — the
+single-owner rule noted in the source.
+
+DONE: F23 step 3 — the music context is a tempo, not a device field (sound/sound.{c,h}, lua/modules/misc/lsound.c)
+Carried out. New sound_music_time_signature_default() initialises 4/4 @
+120 only if unset; lsound.attach calls it instead of resetting
+unconditionally, so attaching a second buzzer stops silently retiming the
+first; an explicit timesignature call still sets the tempo deliberately
+for the following music.
+
+DONE: F23 step 4 — rc-switch: one owned receiver, holds around the callback (rc-switch/rc-switch.c)
+Carried out. A guard mutex (receive_cb_mtx) owns the receive_callback
+exchange and the listen_active flag; the running invocation takes a
+luaS_callback hold and drops it after the call, so a teardown destroys
+nothing under a running callback; a second async listen is refused
+("already listening, cancel first") instead of spawning a second thread
+polling the same receiver and overwriting the callback ref; the blocking
+listen mode (which intentionally re-purposes the single receiver, stopping
+the async thread first) and rcswitch_destroy release the owner state under
+the guard. pthread.h include added.
+
+DONE: F23 step 5 — compile check and close out
+The user ran idf.py build — first pass failed on two scope errors in the
+new bmp code (syslog/LOG_WARNING undeclared: <syslog.h> added; and
+`colours` shadowed inside the bits<24 block while the 8-bit decode loop
+below used it: hoisted to the palette local declaration with a 2-entry
+default for the never-indexing 1-bit path); second build passed. F23
+header closed. Compile-verified only; hardware-exercisable checks: loading
+a 24-bit BMP after an earlier 8-bit BMP load that failed mid-way (no
+double-free of the stale palette pointer), an 8-bit BMP whose header
+claims more colours than it carries (clamped + masked, no OOB), a second
+sound.attach on a DAC pin already in use (refused instead of freeing under
+the first device), a musical sequence played across a second attach (tempo
+preserved), a second rcswitch async listen (refused instead of a second
+thread over the same receiver), and rcswitch blocking mode after async
+(the receiver released cleanly under the guard).
 
 TODO: Design flaw F24 — misc architecturally fragile pieces
 portDISABLE_INTERRUPTS as pseudo-critical-section for multi-second ops (and only

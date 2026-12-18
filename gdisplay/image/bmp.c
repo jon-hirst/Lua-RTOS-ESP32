@@ -67,6 +67,7 @@
 #include <errno.h>
 #include <string.h>
 #include <stdio.h>
+#include <syslog.h>
 
 #include <sys/stat.h>
 
@@ -87,8 +88,12 @@ typedef struct __attribute__((packed)) {
    uint32_t importantcolours;   	  /* Important colours           */
 } bmp_header_t;
 
-// Current palette
-static uint8_t *palette = NULL;
+/*
+ * (Lua-RTOS) See the per-call-state note in notes/design-flaws.md: the
+ * palette is per-call state — the old file static had no owner (freed
+ * not nulled on two error paths, double-freeing the stale pointer on the
+ * next 24-bit load).
+ */
 
 /*
  * Operation functions
@@ -164,14 +169,30 @@ driver_error_t *gdisplay_image_bmp(int x, int y, const char *fname) {
 		}
 	}
 
-	// Load palette
+	// Load palette (a per-call local, freed on every exit path)
+	uint8_t *palette = NULL;
+	uint32_t colours = 2;  // the palette the file actually carries (8-bit path)
+
 	if (header.bits < 24) {
 		if (header.bits == 0) {
 			free(buf);
 			fclose(fhndl);
 			return driver_error(GDISPLAY_DRIVER, GDISPLAY_ERR_IMAGE, "invalid BMP bit depth");
 		}
-		int palette_size = 4 * (header.ncolours?header.ncolours:2 << (header.bits - 1));
+
+		colours = header.ncolours;
+		if (colours == 0) {
+			colours = 2 << (header.bits - 1);
+		}
+
+		// Clamp: some files lie about ncolours, and the decoding below
+		// indexes with a full 8-bit pixel value (up to 256 entries)
+		if (colours > 256) {
+			colours = 256;
+			syslog(LOG_WARNING, "bmp: ncolours clamped to %d", colours);
+		}
+
+		int palette_size = 4 * colours;
 
 		palette = malloc(palette_size);
 		if (!palette) {
@@ -214,6 +235,7 @@ driver_error_t *gdisplay_image_bmp(int x, int y, const char *fname) {
 	else xend = x+header.width-1;
 	int disp_xsize = xend-x+1;
 	if ((disp_xsize <= 1) || (y >= caps->height)) {
+		free(palette);
 		free(buf);
 		fclose(fhndl);
 
@@ -270,7 +292,12 @@ driver_error_t *gdisplay_image_bmp(int x, int y, const char *fname) {
 			}
 
 			for (i=0;i < xrd;i += 1) {
-				gdisplay_rgb_to_color(palette[buf[i] * 4 + 2], palette[buf[i] * 4 + 1], palette[buf[i] * 4], &color);
+				// (Lua-RTOS) See the per-call-state note in
+				// notes/design-flaws.md: the index is masked to the
+				// palette the file actually carries (a lying ncolours used
+				// to be read out of bounds with a full 8-bit pixel value)
+				uint8_t idx = buf[i] & (uint8_t)(colours - 1);
+				gdisplay_rgb_to_color(palette[idx * 4 + 2], palette[idx * 4 + 1], palette[idx * 4], &color);
 
 				// Set pixel
 				gdisplay_set_pixel(x + i, y, color);

@@ -912,6 +912,31 @@ becomes real behaviour, and validation runs in the right direction.
   argument-value call modes across concurrent detached threads; each async
   listen call spawns another thread overwriting the previous callback ref.
 
+**Fixed (F23, PLAN.md):** the rule, stated once: per-call state lives in
+automatic storage owned by the call, or in a device object with one owner;
+a file static may only hold state with exactly one writer and one
+lifecycle.
+
+- bmp: the palette is a local of the load (freed on every exit path,
+  ending the double-free via the freed-not-nulled errors); `ncolours` is
+  clamped to 256 and the 8-bit pixel index masked to the palette the file
+  actually carries.
+- tone: a DAC channel refuses re-setup while its attached sound device
+  owns it (`tone_dac_setup` used to free it under the old owner — two
+  non-owning copies of one handle); PWM channels refuse through
+  `pwm_setup` (F22).
+- sound: the music context (whole note duration) is initialised only if
+  unset — `sound_music_time_signature_default()` — so a second
+  `sound.attach` no longer silently retimes the running one; an explicit
+  `timesignature` call still sets it deliberately.
+- rc-switch: a guard mutex owns the `receive_callback` exchange; the
+  running invocation holds the callback (luaS_callback_hold) and drops it
+  after the call, so a teardown destroys nothing under a running callback;
+  a second async listen is refused ("already listening, cancel first");
+  the blocking listen mode (which intentionally re-purposes the single
+  receiver) and `rcswitch_destroy` release the owner state under the
+  guard.
+
 ## 24. Misc architecturally fragile pieces
 
 - **`portDISABLE_INTERRUPTS` as a pseudo-critical section** for multi-second

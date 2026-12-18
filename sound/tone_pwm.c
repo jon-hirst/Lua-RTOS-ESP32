@@ -71,6 +71,10 @@ driver_error_t *tone_pwm_setup(tone_pwm_config_t *config, tone_pwm_device_h_t *h
 	return NULL;
 }
 
+// (Lua-RTOS) The pwm channel is owned by its creator until its own
+// unsetup (the single-owner rule, see the per-call-state note in
+// notes/design-flaws.md): pwm_setup already refuses a taken channel.
+
 void tone_pwm_unsetup(tone_pwm_device_h_t *h) {
 	if (!*h) return;
 

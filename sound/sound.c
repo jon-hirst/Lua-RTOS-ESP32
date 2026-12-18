@@ -89,6 +89,12 @@ void sound_music_time_signature(int upper, int lower, int bps) {
 	whole_duration = (60000 / bps) * lower;
 }
 
+void sound_music_time_signature_default(void) {
+	if (whole_duration == 0) {
+		sound_music_time_signature(4, 4, 120);
+	}
+}
+
 driver_error_t *sound_music_note(char *note, int octave, tone_gen_device_h_t *h) {
 	driver_error_t *error;
 

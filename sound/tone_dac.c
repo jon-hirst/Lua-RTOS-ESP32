@@ -93,9 +93,14 @@ driver_error_t *tone_dac_setup(tone_dac_config_t *config, tone_dac_device_h_t *h
 		channel = 1;
 	}
 
-	// If device handle is setup, first unsetup
-	if ((_dac[channel].hndl != NULL) && (_dac[channel].device != NULL)) {
-		tone_dac_unsetup(&_dac[channel].device);
+	// (Lua-RTOS) See the per-call-state note in notes/design-flaws.md: the
+	// old code freed the previous channel's device here, while the previous
+	// Lua sound object still held it (two non-owning copies of the same
+	// handle). The channel is owned by its creator until its own unsetup:
+	// refuse instead (the single-owner rule).
+	if (_dac[channel].hndl != NULL) {
+		return driver_error(SOUND_DRIVER, SOUND_ERR_INVALID_DAC_DEVICE,
+				"DAC channel in use by an attached sound device");
 	}
 
 	// Allocate space for device handle
