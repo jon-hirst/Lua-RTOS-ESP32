@@ -43,12 +43,15 @@
 
 #include "esp_wifi_types.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include <pthread.h>
 #include <esp_wifi.h>
 
 #include <time.h>
 #include <stdio.h>
 #include <string.h>
+#include <ctype.h>
+#include <errno.h>
 #include <dirent.h>
 #include <sys/syslog.h>
 #include <sys/path.h>
@@ -70,6 +73,7 @@
 #define PROTOCOL       "HTTP/1.1"
 #define RFC1123FMT     "%a, %d %b %Y %H:%M:%S GMT"
 #define HTTP_BUFF_SIZE 1024
+#define HTTP_POST_BODY_MAX 16384
 #define CAPTIVE_SERVER_NAME	"config-esp32-settings"
 
 #include "lua.h"
@@ -127,13 +131,29 @@ typedef struct {
 	char *data;
 	char *chunk_buffer;
 	char *printf_buffer;
+	int64_t deadline_us;
 } http_request_handle;
 
-#define HTTP_Request_Normal_initializer { config, client, NULL, 0, &client_addr, client_addr_len, NULL, NULL, NULL, NULL, NULL };
-#define HTTP_Request_Secure_initializer { config, client, ssl,  0, &client_addr, client_addr_len, NULL, NULL, NULL, NULL, NULL };
+#define HTTP_Request_Normal_initializer { config, client, NULL, 0, &client_addr, client_addr_len, NULL, NULL, NULL, NULL, NULL, 0 };
+#define HTTP_Request_Secure_initializer { config, client, ssl,  0, &client_addr, client_addr_len, NULL, NULL, NULL, NULL, NULL, 0 };
 
 static http_server_config http_normal = HTTP_Normal_initializer;
 static http_server_config http_secure = HTTP_Secure_initializer;
+
+/*
+ * Per-request handle for the Lua-facing functions (F09). The served page
+ * runs with its whole entry serialized under luaS_callback_lock, so one
+ * file-static "current request" is exactly one request at a time; page
+ * code can no longer read, swap or forge the handle through the
+ * http_internal_handle Lua global. http_execute_lua sets it before running
+ * a page and clears it when the page ends, error or not.
+ */
+static http_request_handle *http_current_request = NULL;
+
+static http_request_handle *http_request_of(lua_State *L) {
+	(void)L;
+	return http_current_request;
+}
 
 int is_lua(char *name) {
 	char *ext = strrchr(name, '.');
@@ -166,8 +186,32 @@ char *get_mime_type(char *name) {
 	return NULL;
 }
 
+/*
+ * Plain writes go through a retry loop: the old send(..., MSG_DONTWAIT)
+ * returned short or EWOULDBLOCK and no caller checked, leaving a truncated
+ * body behind a declared Content-Length. send() blocks and is bounded by
+ * the connection's SO_SNDTIMEO. Returns the total sent, or -1 on error.
+ */
+static int send_all(int socket, const char *buffer, int length) {
+	int total = 0;
+
+	while (total < length) {
+		int rc = send(socket, buffer + total, length - total, 0);
+		if (rc <= 0) {
+			return -1;
+		}
+		total += rc;
+	}
+
+	return total;
+}
+
 static int request_write(http_request_handle *request, char *buffer, int length) {
-	return (request->config->secure) ? SSL_write(request->ssl, buffer, length) : send(request->socket, buffer, length, MSG_DONTWAIT);
+	if (request->config->secure) {
+		return SSL_write(request->ssl, buffer, length);
+	}
+
+	return send_all(request->socket, buffer, length);
 }
 
 #define BUFFER_SIZE_INITIAL 256
@@ -208,79 +252,162 @@ static int do_printf(http_request_handle *request, const char *fmt, ...) {
 	return ret;
 }
 
-static char *do_gets(char *s, int size, http_request_handle *request) {
+/*
+ * Framing reader (F09): reads CRLF-terminated lines with an explicit
+ * maximum length, and reads exact byte counts (bodies), over the plain
+ * socket or the SSL session. Every refill is bounded by the connection
+ * deadline, so a client dribbling one byte every 30 s — a dribble the
+ * per-call SO_RCVTIMEO never catches — holds the (serial) server for no
+ * more than the deadline, and a line that does not fit is an error, not
+ * silently-truncated input that desynchronises framing.
+ */
+#define REQUEST_TIMEOUT_S 15
 
-	int socket = request->config->secure ? SSL_get_fd(request->ssl) : request->socket;
+#define READER_LINE_OK      1
+#define READER_EOF          0   /* clean end of stream, nothing buffered */
+#define READER_ERR_TIMEOUT  -1  /* deadline or SO_RCVTIMEO/SO_SNDTIMEO expiry */
+#define READER_ERR_OVERFLOW -2  /* line does not fit its buffer */
+#define READER_ERR_ERROR    -3  /* other read error */
 
-	fd_set set;
-	FD_ZERO(&set); /* clear the set */
-	FD_SET(socket, &set); /* add our file descriptor to the set */
-	struct timeval timeout = {0L, 100L}; //wait up to 100ms
+typedef struct {
+	http_request_handle *request;
+	char buf[HTTP_BUFF_SIZE];
+	int fill;
+	int pos;
+} http_reader;
 
+static int reader_fill(http_reader *r) {
+	http_request_handle *request = r->request;
+	int space;
 	int rc;
-	char *c = s;
-	while (c < (s + size - 1)) {
+	int64_t now = esp_timer_get_time();
 
-		if (request->config->secure) {
+	if (now >= request->deadline_us) {
+		return READER_ERR_TIMEOUT;
+	}
 
-			//only do this once for secure (or if nothing pending)
-			if (c == s && 0 == SSL_pending(request->ssl)) {
-				// select supports setting a timeout
-				// so *only* if select tells us data
-				// is ready we read the data using recv
-				rc = select(socket+1, &set, NULL, NULL, &timeout);
-				if (rc == -1) {
-					syslog(LOG_DEBUG, "http: select failed\r");
-					return NULL;
-				}
-				else if (rc == 0 && !FD_ISSET(socket, &set)) {
-					//no data received or connection is closed
-					syslog(LOG_DEBUG, "http: no data received\r");
-					break;
-				}
-			}
-
-			//see http://www.past5.com/tutorials/2014/02/21/openssl-and-select/
-			int ssl_error;
-			rc = SSL_read(request->ssl, c, 1);
-
-			//check SSL errors
-			switch(ssl_error = SSL_get_error(request->ssl,rc)) {
-				case SSL_ERROR_NONE:
-					//all good - we do our stuff with the newly read character below
-					break;
-				case SSL_ERROR_ZERO_RETURN:	 	//connection closed by client, clean up
-				case SSL_ERROR_WANT_READ:			//the operation did not complete, block the read
-				case SSL_ERROR_WANT_WRITE:		//the operation did not complete
-				case SSL_ERROR_SYSCALL:				//some I/O error occured (could be caused by false start in Chrome for instance), disconnect the client and clean up
-				default:											//some other error, clean up
-					return NULL;
-					break;
-			}
+	// Compact: move the unconsumed bytes to the buffer front
+	if (r->pos > 0) {
+		if (r->pos < r->fill) {
+			memmove(r->buf, r->buf + r->pos, r->fill - r->pos);
 		}
-		else
-			rc = recv(socket, c, 1, MSG_WAITALL);
+		r->fill -= r->pos;
+		r->pos = 0;
+	}
 
-		if (rc>0) {
-			//syslog(LOG_DEBUG, "http: got %c\r", *c);
-			if (*c == '\n') {
-				c++;
-				break;
+	space = HTTP_BUFF_SIZE - r->fill;
+	if (space == 0) {
+		// Full without a terminator seen so far: caller treats as overflow
+		return READER_ERR_OVERFLOW;
+	}
+
+	if (request->config->secure) {
+		rc = SSL_read(request->ssl, r->buf + r->fill, space);
+		if (rc <= 0) {
+			int err = SSL_get_error(request->ssl, rc);
+			if (err == SSL_ERROR_ZERO_RETURN) {
+				return READER_EOF;
 			}
-			c++;
+			// A timed-out socket read surfaces as SSL_ERROR_SYSCALL
+			if (err == SSL_ERROR_SYSCALL && ((errno == EAGAIN) || (errno == EWOULDBLOCK))) {
+				return READER_ERR_TIMEOUT;
+			}
+			return READER_ERR_ERROR;
 		}
-		else if (rc==0) {
-			//no data received or connection is closed
-			syslog(LOG_DEBUG, "http: no data received or connection is closed\r");
-			break;
+	} else {
+		rc = recv(request->socket, r->buf + r->fill, space, 0);
+		if (rc == 0) {
+			return READER_EOF;
 		}
-		else {
-			syslog(LOG_DEBUG, "http: discarding half-received data\r");
-			return NULL; //discard half-received data
+		if (rc < 0) {
+			// Includes SO_RCVTIMEO expiry (EAGAIN/EWOULDBLOCK)
+			return READER_ERR_ERROR;
 		}
 	}
-	*c = 0;
-	return (c == s ? 0 : s);
+
+	r->fill += rc;
+	return READER_LINE_OK;
+}
+
+/*
+ * Read one line, terminated by LF, into out. CR immediately before the LF
+ * is stripped; a line may also be empty. Returns READER_LINE_OK with the
+ * line NUL-terminated, or one of the READER_ERR_* statuses: overflow when
+ * the line does not fit, EOF on a clean end of stream with nothing
+ * buffered, timeout/error otherwise. An unterminated line seen at EOF is
+ * an error (framing never guesses).
+ */
+static int reader_line(http_reader *r, char *out, int out_size) {
+	int i;
+
+	for (;;) {
+		for (i = r->pos; i < r->fill; i++) {
+			if (r->buf[i] == '\n') {
+				int linelen = i - r->pos;
+				if ((linelen > 0) && (r->buf[i - 1] == '\r')) {
+					linelen--;
+				}
+
+				if (linelen >= out_size) {
+					// Consume the line so the connection could in principle
+					// be reused; callers close it anyway after an error
+					r->pos = i + 1;
+					return READER_ERR_OVERFLOW;
+				}
+
+				memcpy(out, r->buf + r->pos, linelen);
+				out[linelen] = '\0';
+				r->pos = i + 1;
+
+				return READER_LINE_OK;
+			}
+		}
+
+		// No terminator in the buffered bytes: refill
+		int rc = reader_fill(r);
+		if (rc == READER_EOF) {
+			// EOF with pending unconsumed bytes: unterminated line
+			return (r->fill > r->pos) ? READER_ERR_ERROR : READER_EOF;
+		}
+		if (rc == READER_ERR_OVERFLOW || rc == READER_ERR_TIMEOUT || rc == READER_ERR_ERROR) {
+			return rc;
+		}
+	}
+}
+
+/*
+ * Read exactly length bytes (framing by count, binary-safe) into out,
+ * which must hold length + 1 bytes; out[length] is NUL. Returns
+ * READER_LINE_OK (length bytes read), READER_EOF (stream ended before the
+ * body was complete), or READER_ERR_*. On success any leftover frame
+ * bytes stay buffered.
+ */
+static int reader_read(http_reader *r, char *out, int length) {
+	int got = 0;
+
+	while (got < length) {
+		if (r->pos < r->fill) {
+			int take = r->fill - r->pos;
+			if (take > length - got) {
+				take = length - got;
+			}
+
+			memcpy(out + got, r->buf + r->pos, take);
+			r->pos += take;
+			got += take;
+			continue;
+		}
+
+		int rc = reader_fill(r);
+		if (rc == READER_ERR_OVERFLOW) {
+			return READER_ERR_ERROR;  // buffer full only matters for lines
+		}
+		if (rc != READER_LINE_OK) {
+			return rc;
+		}
+	}
+
+	return READER_LINE_OK;
 }
 
 void send_headers(http_request_handle *request, int status, char *title, char *extra, char *mime, int length) {
@@ -399,11 +526,7 @@ int http_status(lua_State* L) {
 	const char *content_type = luaL_optstring( L, 4, "text/html" );
 	int content_length = luaL_optinteger( L, 5, -1 );
 
-	lua_getglobal(L, "http_internal_handle");
-	if (!lua_islightuserdata(L, -1)) {
-		return luaL_error(L, "this function may only be called inside a lua script served by httpsrv");
-	}
-	http_request_handle *request = (http_request_handle*)lua_touserdata(L, -1);
+	http_request_handle *request = http_request_of(L);
 
 	if (!request) {
 		return luaL_error(L, "this function may only be called inside a lua script served by httpsrv");
@@ -427,11 +550,7 @@ int http_status(lua_State* L) {
 
 int http_print(lua_State* L) {
 
-	lua_getglobal(L, "http_internal_handle");
-	if (!lua_islightuserdata(L, -1)) {
-		return luaL_error(L, "this function may only be called inside a lua script served by httpsrv");
-	}
-	http_request_handle *request = (http_request_handle*)lua_touserdata(L, -1);
+	http_request_handle *request = http_request_of(L);
 
 	if (!request) {
 		return luaL_error(L, "this function may only be called inside a lua script served by httpsrv");
@@ -459,11 +578,7 @@ int http_print(lua_State* L) {
 
 int http_reboot(lua_State* L) {
 
-	lua_getglobal(L, "http_internal_handle");
-	if (!lua_islightuserdata(L, -1)) {
-		return luaL_error(L, "this function may only be called inside a lua script served by httpsrv");
-	}
-	http_request_handle *request = (http_request_handle*)lua_touserdata(L, -1);
+	http_request_handle *request = http_request_of(L);
 
 	if (!request) {
 		return luaL_error(L, "this function may only be called inside a lua script served by httpsrv");
@@ -583,8 +698,8 @@ static int http_execute_lua (lua_State *L) {
 					lua_setglobal(L, "http_remote_port");
 					lua_pushstring(L, path);
 					lua_setglobal(L, "http_script_name");
-					lua_pushlightuserdata(L, (void*)request);
-					lua_setglobal(L, "http_internal_handle");
+					// Per-request handle out of the Lua global namespace (F09)
+					http_current_request = request;
 					lua_unlock(L);
 
 					int rc = lua_pcall(L, 0, 0, 0);
@@ -615,8 +730,8 @@ static int http_execute_lua (lua_State *L) {
 					lua_setglobal(L, "http_remote_port");
 					lua_pushnil(L);
 					lua_setglobal(L, "http_script_name");
-					lua_pushnil(L);
-					lua_setglobal(L, "http_internal_handle");
+					// Clear whatever the page ended with, error or not
+					http_current_request = NULL;
 					lua_unlock(L);
 
 					free(buffer);
@@ -804,6 +919,32 @@ int filepath_merge(char *newpath, const char *rootpath, const char *reqpath, con
 	return 1;
 }
 
+// Percent-decode, in place (decoding only shrinks the string). Returns 0
+// on success, -1 when a % escape is malformed (the caller answers 400).
+static int http_url_decode(char *s) {
+	char *w = s;
+	const char *r = s;
+	char hex[3];
+
+	while (*r) {
+		if (*r == '%') {
+			if (!isxdigit((unsigned char)r[1]) || !isxdigit((unsigned char)r[2])) {
+				return -1;
+			}
+			hex[0] = r[1];
+			hex[1] = r[2];
+			hex[2] = '\0';
+			*w++ = (char)strtol(hex, NULL, 16);
+			r += 3;
+		} else {
+			*w++ = *r++;
+		}
+	}
+	*w = '\0';
+
+	return 0;
+}
+
 static void list_dir(http_request_handle *request, char *pathbuf, struct stat *statbuf, int len) {
 	DIR *dir;
 	struct dirent *de;
@@ -892,6 +1033,7 @@ static bool remote_matches_ap_subnet(http_request_handle *request) {
 }
 
 static int process(http_request_handle *request) {
+	http_reader reader = { request, {0}, 0, 0 };
 	char *reqbuf;
 	char *databuf = NULL;
 	char *host = NULL;
@@ -899,6 +1041,7 @@ static int process(http_request_handle *request) {
 	struct stat statbuf;
 	char *pathbuf;
 	int len;
+	int rc;
 
 	// Allocate space for buffers
 	reqbuf = calloc(1, HTTP_BUFF_SIZE);
@@ -914,42 +1057,82 @@ static int process(http_request_handle *request) {
 		return 0;
 	}
 
-	if (!do_gets(reqbuf, HTTP_BUFF_SIZE, request) || 0 == strlen(reqbuf) ) {
+	// Request line, framed by CRLF. Overflow is 414, not truncation-fed
+	// framing garbage; deadline expiry is 408.
+	rc = reader_line(&reader, reqbuf, HTTP_BUFF_SIZE);
+	if (rc == READER_ERR_OVERFLOW) {
+		send_error(request, 414, "Request-URI Too Large", NULL, "Request line too large.");
+		free(reqbuf);
+		free(pathbuf);
+		return 0;
+	}
+	if (rc == READER_ERR_TIMEOUT) {
+		send_error(request, 408, "Request Timeout", NULL, "Took too long to send the request.");
+		free(reqbuf);
+		free(pathbuf);
+		return 0;
+	}
+	if ((rc != READER_LINE_OK) || (reqbuf[0] == '\0')) {
 		send_error(request, 400, "Bad Request", NULL, "Got empty request buffer.");
 		free(reqbuf);
 		free(pathbuf);
 		return 0;
 	}
 
-	char *save_ptr = NULL;
-	request->method = strtok_r(reqbuf, " ", &save_ptr);
-	request->path = strtok_r(NULL, " ", &save_ptr);
-	protocol = strtok_r(NULL, "\r", &save_ptr);
+	// Request-line framing: method SP path [SP protocol]. The reader has
+	// already stripped CRLF, so no truncation-patched \r can survive here,
+	// and a line without its tokens is 400 instead of a desync.
+	{
+		char *p = reqbuf;
 
-	if(!request->method) {
+		while (*p == ' ') p++;
+		request->method = p;
+		while (*p && (*p != ' ')) p++;
+
+		if (*p == '\0') {
+			// No path token
+			send_error(request, 400, "Bad Request", NULL, "Could not parse request line.");
+			free(reqbuf);
+			free(pathbuf);
+			return 0;
+		}
+		*p++ = '\0';
+
+		while (*p == ' ') p++;
+		request->path = p;
+
+		char *sp = strchr(p, ' ');
+		if (sp) {
+			*sp++ = '\0';
+			while (*sp == ' ') sp++;
+			protocol = sp;
+		} else {
+			protocol = NULL;
+		}
+	}
+
+	if (request->path[0] == '\0') {
 		send_error(request, 400, "Bad Request", NULL, "Could not parse request line.");
 		free(reqbuf);
 		free(pathbuf);
 		return 0;
 	}
 
-	if(!request->path) {
-		len = strlen(request->method)-1;
-		while(len>0 && (request->method[len]=='\r' || request->method[len]=='\n')) {
-			request->method[len] = 0;
-			len--;
-		}
-		request->path = "/";
-	}
+	// Percent-decode the path segment only; the query string is passed to
+	// pages raw, as before
+	{
+		char *q = strchr(request->path, '?');
+		int pathlen = q ? (int)(q - request->path) : (int)strlen(request->path);
+		char saved = request->path[pathlen];
 
-	//in case the protocol wasn't given we need to fix the path
-	if(!protocol) {
-		len = strlen(request->path)-1;
-		while(len>=0 && (request->path[len]=='\r' || request->path[len]=='\n')) {
-			request->path[len] = 0;
-			len--;
+		request->path[pathlen] = '\0';
+		if (http_url_decode(request->path) < 0) {
+			send_error(request, 400, "Bad Request", NULL, "Path contains malformed percent-encoding.");
+			free(reqbuf);
+			free(pathbuf);
+			return 0;
 		}
-		if(!strlen(request->path)) request->path = "/";
+		request->path[pathlen] = saved;
 	}
 
 	if(strcasecmp(request->method, "GET") == 0 && request->path) {
@@ -964,7 +1147,12 @@ static int process(http_request_handle *request) {
 	if (captivedns_running() && (wifi_mode == WIFI_MODE_AP || wifi_mode == WIFI_MODE_APSTA) && remote_matches_ap_subnet(request)) {
 
 		//find the Host: header and check if it matches our IP or captive server name
-		while (do_gets(pathbuf, HTTP_BUFF_SIZE, request) && strlen(pathbuf)>0 ) {
+		rc = READER_LINE_OK;
+		while ((rc = reader_line(&reader, pathbuf, HTTP_BUFF_SIZE)) == READER_LINE_OK) {
+			if (pathbuf[0] == '\0') {
+				//end of headers
+				break;
+			}
 
 			//quick check if the first char matches, only then do strcasestr
 			if(pathbuf[0]=='h' || pathbuf[0]=='H') {
@@ -972,11 +1160,12 @@ static int process(http_request_handle *request) {
 
 				//check if the line begins with "Host:"
 				if (host==(char *)pathbuf) {
-					save_ptr = NULL;
-					host = strtok_r(host, ":", &save_ptr); //Host:
-					host = strtok_r(NULL, "\r", &save_ptr); //the actual host
-					if (!host) continue;
-					while(*host==' ') host++; //skip any spaces after the colon
+					host = pathbuf + strlen("Host:");
+					while (*host == ' ') host++; //skip any spaces after the colon
+
+					if (!*host) {
+						continue; //empty host: keep looking, as the old parse did
+					}
 
 					if (0 == strcasecmp(CAPTIVE_SERVER_NAME, host) ||
 							0 == strcasecmp(ap_ip4addr_str, host)) {
@@ -998,65 +1187,88 @@ static int process(http_request_handle *request) {
 					}
 				}
 			}
-
 		} // while
+
+		// A header line that does not fit is 431, not truncated desync
+		if (rc == READER_ERR_OVERFLOW) {
+			send_error(request, 431, "Request Header Fields Too Large", NULL, "Header line too large.");
+			free(reqbuf);
+			free(pathbuf);
+			request->path = NULL;
+			request->data = NULL;
+			return 0;
+		}
 	} // AP mode
 
-	if (!request->method || !request->path) {
-		free(reqbuf);
-		free(pathbuf);
-		request->path = NULL;
-		request->data = NULL;
-		return -1; //protocol may be omitted
-	}
-
 	if(strcasecmp(request->method, "POST") == 0) {
-		char *skip;
-		int contentlength = HTTP_BUFF_SIZE;
+		int content_length = 0;
+		int have_content_length = 0;
+
 		//skip headers to the actual request data
-		while (do_gets(pathbuf, HTTP_BUFF_SIZE, request) && strlen(pathbuf)>0 ) {
-			if (strlen(pathbuf)<3) {
-				skip = pathbuf;
-				while (*skip=='\r' || *skip=='\n') skip++;
-				if (strlen(skip)==0) {
-					break;
-				}
+		rc = READER_LINE_OK;
+		while ((rc = reader_line(&reader, pathbuf, HTTP_BUFF_SIZE)) == READER_LINE_OK) {
+			if (pathbuf[0] == '\0') {
+				//end of headers
+				break;
 			}
-			else {
-				//look for the content-length header to avoid
-				//a timeout later when reading the actual request data
 
-				//quick check if the first char matches, only then do strcasestr
-				if(pathbuf[0]=='c' || pathbuf[0]=='C') {
-					char *contentlen = strcasestr(pathbuf, "Content-Length:");
+			//look for the content-length header to avoid
+			//a timeout later when reading the actual request data
 
-					//check if the line begins with "Content-Length:"
-					if (contentlen==(char *)pathbuf) {
-						save_ptr = NULL;
-						contentlen = strtok_r(contentlen, ":", &save_ptr); //Content-Length:
-						contentlen = strtok_r(NULL, "\r", &save_ptr); //the actual content length
-						if (contentlen) {
-							while(*contentlen==' ') contentlen++; //skip any spaces after the colon
-							int clen = atoi(contentlen);
-							contentlength = (clen > 0 && clen < HTTP_BUFF_SIZE) ? clen + 1 : HTTP_BUFF_SIZE;
-						}
+			//quick check if the first char matches, only then do strcasestr
+			if(pathbuf[0]=='c' || pathbuf[0]=='C') {
+				if (strcasestr(pathbuf, "Content-Length:") == (char *)pathbuf) {
+					char *contentlen = pathbuf + strlen("Content-Length:"); //the actual content length
+					while (*contentlen == ' ') contentlen++; //skip any spaces after the colon
+					int clen = atoi(contentlen);
+					if (clen > 0) {
+						content_length = clen;
+						have_content_length = 1;
 					}
 				}
 			}
 		} // while headers
-		//while empty lines
-		while (do_gets(pathbuf, contentlength, request) && strlen(pathbuf)>0 ) {
-			if (pathbuf && strlen(pathbuf)>0) {
-				skip = pathbuf;
-				while (*skip=='\r' || *skip=='\n') skip++;
-				if (strlen(skip)>0) {
-					break;
-				}
+
+		if (rc == READER_ERR_OVERFLOW) {
+			send_error(request, 431, "Request Header Fields Too Large", NULL, "Header line too large.");
+			free(reqbuf);
+			free(pathbuf);
+			request->path = NULL;
+			request->data = NULL;
+			return 0;
+		}
+		if (rc == READER_ERR_TIMEOUT) {
+			send_error(request, 408, "Request Timeout", NULL, "Took too long to send the request.");
+			free(reqbuf);
+			free(pathbuf);
+			request->path = NULL;
+			request->data = NULL;
+			return 0;
+		}
+		if (rc == READER_ERR_ERROR) {
+			send_error(request, 400, "Bad Request", NULL, "Error reading request headers.");
+			free(reqbuf);
+			free(pathbuf);
+			request->path = NULL;
+			request->data = NULL;
+			return 0;
+		}
+
+		//Framing by count: exactly Content-Length bytes, binary-safe (the
+		//old framing read the body as lines and kept only the last one,
+		//destroying binary/multipart bodies). No Content-Length is an empty
+		//body, as before.
+		if (have_content_length) {
+			if (content_length > HTTP_POST_BODY_MAX) {
+				send_error(request, 413, "Payload Too Large", NULL, "POST body too large.");
+				free(reqbuf);
+				free(pathbuf);
+				request->path = NULL;
+				request->data = NULL;
+				return 0;
 			}
-		} // while empty lines
-		//preserve the data
-		if (pathbuf && strlen(pathbuf)>0 ) {
-			databuf = calloc(1, strlen(pathbuf)+1);
+
+			databuf = calloc(1, content_length + 1);
 			if (!databuf) {
 				send_error(request, 500, "Internal Server Error", NULL, "Error allocating POST data memory.");
 				free(reqbuf);
@@ -1065,9 +1277,22 @@ static int process(http_request_handle *request) {
 				request->data = NULL;
 				return 0;
 			}
-			strcpy(databuf, pathbuf);
+
+			rc = reader_read(&reader, databuf, content_length);
+			if (rc != READER_LINE_OK) {
+				//The stream ended before the declared body was complete:
+				//framing by count never guesses
+				send_error(request, 400, "Bad Request", NULL, "POST body incomplete.");
+				free(databuf);
+				free(reqbuf);
+				free(pathbuf);
+				request->path = NULL;
+				request->data = NULL;
+				return 0;
+			}
+
 			request->data = databuf;
-		} // while
+		}
 	}
 
 	syslog(LOG_DEBUG, "http: %s %s %s\r", request->method, request->path, protocol ? protocol:"");
@@ -1315,10 +1540,12 @@ static void *http_thread(void *arg) {
 			if (config->secure) {
 				ssl = SSL_new(ctx);
 				if (!ssl) {
+					// Give up the connection, not the accept loop: the old
+					// break shut the whole server down permanently on every
+					// session-creation failure
 					syslog(LOG_ERR, "http: couldn't create SSL session\n");
 					close(client);
-					client = -1;
-					break; //exit the loop to shutdown the server
+					continue;
 				}
 
 				SSL_set_fd(ssl, client);
@@ -1334,6 +1561,7 @@ static void *http_thread(void *arg) {
 					}
 				} else {
 					http_request_handle request = HTTP_Request_Secure_initializer;
+					request.deadline_us = esp_timer_get_time() + (int64_t)REQUEST_TIMEOUT_S * 1000000LL;
 					process(&request);
 				}
 
@@ -1344,6 +1572,7 @@ static void *http_thread(void *arg) {
 			else
 			{
 				http_request_handle request = HTTP_Request_Normal_initializer;
+				request.deadline_us = esp_timer_get_time() + (int64_t)REQUEST_TIMEOUT_S * 1000000LL;
 				process(&request);
 				shutdown(client, SHUT_RDWR);
 			}

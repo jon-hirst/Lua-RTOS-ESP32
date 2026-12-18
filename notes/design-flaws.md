@@ -316,6 +316,21 @@ accept loop permanently (`1306-1313`). Per-request state lives in a Lua global
 (`http_internal_handle`, `402-458`) — the server cannot grow to concurrent
 requests without a rewrite.
 
+Fixed by PLAN.md F09: `http/httpsrv.c` now reads through a framing reader —
+CRLF-terminated lines with an explicit maximum (overflow answers 414 for the
+request line, 431 for a header line, the old code truncated at 1 024 and fed
+the garbage onward), count-framed binary-safe POST bodies (Content-Length is
+no longer silently capped and bodies are not read as lines), and a
+per-connection deadline set at accept that bounds a dribbling or slow-loris
+client in seconds. The request line is tokenized explicitly and
+percent-decoded (malformed line or escape → 400, no `strtok_r` recovery).
+Plain writes retry through `send_all` under the existing SO_SNDTIMEO instead
+of one-shot `MSG_DONTWAIT` sends nobody checked under a declared
+Content-Length; `SSL_new` failure closes the connection and continues the
+accept loop. The per-request handle left the Lua global namespace
+(`http_internal_handle`): a single serialized current-request static,
+cleared when the page ends, error or not.
+
 ## 10. Unbounded Lua execution runs inside library-critical contexts
 
 Lua callbacks run synchronously from foreign library threads while those

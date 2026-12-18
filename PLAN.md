@@ -4208,12 +4208,119 @@ time), and VM-lock sharing between the REPL and background threads
 User runs idf.py build. Update the Flaw 8 section in notes/design-flaws.md,
 move the steps to DONE.
 
-TODO: Design flaw F09 — replace the HTTP server parser with a framing state machine
+DONE: Design flaw F09 — replace the HTTP server parser with a framing state machine
 1 024-byte buffer with byte-at-a-time recv, strtok_r, truncation as framing
 (request-line desync, bodies read as lines keeping only the last), serial server
 pinned by one dribbling client, unchecked MSG_DONTWAIT writes with Content-Length
 declared, SSL_new failure kills the accept loop permanently, per-request state in
 a Lua global (Flaw 9).
+
+The framing rule: length and terminators are explicit, truncation is an error,
+and every connection is bounded in time. A buffered reader (frame reader) reads
+CRLF-terminated lines with a maximum length and reads bytes-count framing
+(Content-Length) binary-safe; a per-connection deadline bounds the whole request
+so a dribbling client holds the serial server for seconds, not per byte forever;
+a line that does not fit is a 414/431 with the connection closed, never parsed
+garbage.
+
+Carried out across six steps: http/httpsrv.c reads through http_reader
+(reader_line / reader_read) with an explicit overflow status and a
+per-connection deadline set at accept; the request line is tokenized
+explicitly and percent-decoded; POST bodies are byte-framed by
+Content-Length; plain writes retry through send_all under SO_SNDTIMEO;
+SSL_new failure continues the accept loop; the per-request handle left
+the http_internal_handle Lua global for a serialized file-static cleared
+on page end. The http component's CMakeLists REQUIRES gained esp_timer
+for the deadline clock. Flaw 9 section in notes/design-flaws.md updated.
+
+The framing rule: length and terminators are explicit, truncation is an error,
+and every connection is bounded in time. A buffered reader (frame reader) reads
+CRLF-terminated lines with a maximum length and reads bytes-count framing
+(Content-Length) binary-safe; a per-connection deadline bounds the whole request
+so a dribbling client holds the serial server for seconds, not per byte forever;
+a line that does not fit is a 414/431 with the connection closed, never parsed
+garbage.
+
+DONE: F09 step 1 — buffered framing reader with a per-connection deadline (http/httpsrv.c)
+Carried out. do_gets (recv(...,1,MSG_WAITALL) per byte, truncation at
+1 024) is replaced by http_reader: reader_fill compacts a 1 024-byte
+buffer, respects a per-connection deadline before every read and maps
+plain recv / SSL_read outcomes to four explicit statuses; reader_line
+reads one CRLF-terminated line stripped of CR/LF, never truncates (an
+unfitting line is READER_ERR_OVERFLOW), distinguishes clean EOF from an
+unterminated line at EOF (error — framing never guesses), maps socket
+timeout to READER_ERR_TIMEOUT; reader_read reads an exact byte count,
+binary-safe, for bodies. The request handle carries deadline_us, set at
+accept (REQUEST_TIMEOUT_S = 15 s, plus the existing 60 s SO_RCVTIMEO
+capping any single blocked read): a dribbling client sending one byte
+every 30 s — whose per-call recv the old SO_RCVTIMEO never caught — is
+cut at the deadline instead of holding the serial server indefinitely.
+Request-line overflow answers 414, deadline 408, header-line overflow
+431 (both header loops and the POST header loop), and the connection
+closes — truncation is no longer a framing input.
+
+DONE: F09 step 2 — request line parsed by framing, url-decoded (http/httpsrv.c)
+Carried out. The strtok_r parsing of the request line is an explicit
+tokenizer: skip spaces, method token, at least one space, path token, an
+optional protocol token; a line with no path is 400 "Could not parse
+request line." — the old code turned a spaceless line into a "method",
+patched \r out of the path substring and made "/" up for desync gaps;
+CRLF can no longer survive into tokens because the reader strips it.
+The path segment (up to '?') is now percent-decoded in place (decoding
+only shrinks), the query string is passed to pages raw as before; a
+malformed % escape is 400. The dead "protocol may be omitted" recovery
+block is gone — method/path are always valid beyond parsing.
+
+DONE: F09 step 3 — POST body framed by Content-Length, binary-safe (http/httpsrv.c)
+Carried out. POST bodies were read with do_gets line-by-line —
+binary/multipart bodies destroyed, only the last line survived, and
+Content-Length was silently capped at 1 024 clamped to the buffer size.
+The body is now read with reader_read of exactly Content-Length bytes
+into an allocated buffer, whatever the bytes are; the Content-Length
+header parse is a plain colon-value scan (no strtok_r). Above a new
+HTTP_POST_BODY_MAX (16 KB) the request is 413 "Payload Too Large"; a
+stream that ends before the declared length is 400 "POST body
+incomplete"; a POST with no Content-Length keeps the old empty-body
+behaviour for compatibility.
+
+DONE: F09 step 4 — checked writes; SSL_new failure must not kill the accept loop (http/httpsrv.c)
+Carried out. Plain responses go through send_all(): a blocking send
+retry loop bounded by the connection's SO_SNDTIMEO, replacing
+send(..., MSG_DONTWAIT) whose short/EWOULDBLOCK result no caller
+checked while Content-Length was already declared; SSL writes stay
+SSL_write. In http_thread, SSL_new failure now close()s the client and
+continues the accept loop — the break that previously exited the loop
+"to shutdown the server" killed the whole HTTPS server permanently on
+any session-creation failure.
+
+DONE: F09 step 5 — per-request handle out of the Lua global namespace (http/httpsrv.c)
+Carried out. http_status/http_print/http_reboot no longer read the
+request through the http_internal_handle lightuserdata Lua global —
+page code could read, swap or forge it (garbage pointer into
+request_write crashed the server thread). A file-static
+http_current_request is set in http_execute_lua around each page
+execution (the whole entry runs serialized under luaS_callback_lock, so
+one static is exactly one request) and cleared when the page ends,
+error or not; the Lua-facing functions error when it is NULL, as
+before. The page-visible http_method/http_uri/http_request/... globals
+remain, they are the page API.
+
+DONE: F09 step 6 — compile check and close out
+The user ran idf.py build — passed after one fix (the http component's
+CMakeLists REQUIRES list needed esp_timer for the new deadline clock
+include; everything else compiled first try). The Flaw 9 section in
+notes/design-flaws.md carries the fix summary. All six F09 steps closed.
+Compile-verified only; hardware-exercisable checks: a request line longer
+than 1 024 bytes (was parsed garbage, now 414 + close), a header line
+longer than 1 024 (now 431), a POST with a binary or multipart body
+(was destroyed by line-framing, now byte-framed intact), a POST body
+over 16 KB (413), a client dribbling one byte every 30 s (previously
+held the serial server indefinitely; now cut at the connection
+deadline), a plain response that outgrows the socket buffer (short
+send, was a silent truncation under a declared Content-Length; now
+retried to completion or SO_SNDTIMEO), an HTTPS handshake storm hitting
+SSL_new OOM (was a permanent server death; now one dropped connection),
+and a URL path with %-escapes (now decoded; malformed escape is 400).
 
 TODO: Design flaw F10 — no unbounded Lua execution inside library-critical contexts
 Paho receive thread runs subscriber Lua under mqttasync_mutex; LMIC event
