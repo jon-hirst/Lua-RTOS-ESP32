@@ -192,40 +192,35 @@ target_include_directories(${COMPONENT_LIB} PRIVATE
 
 #PRIV_REQUIRES driver bt esp_adc_cal app_update openssl mbedtls wpa_supplicant nmea 
 
-set_property(TARGET ${COMPONENT_LIB} APPEND PROPERTY INTERFACE_LINK_LIBRARIES "-Wl,--wrap=_realloc_r")
-set_property(TARGET ${COMPONENT_LIB} APPEND PROPERTY INTERFACE_LINK_LIBRARIES "-Wl,--wrap=_malloc_r")
-set_property(TARGET ${COMPONENT_LIB} APPEND PROPERTY INTERFACE_LINK_LIBRARIES "-Wl,--wrap=_calloc_r")
-set_property(TARGET ${COMPONENT_LIB} APPEND PROPERTY INTERFACE_LINK_LIBRARIES "-Wl,--wrap=_open_r")
-set_property(TARGET ${COMPONENT_LIB} APPEND PROPERTY INTERFACE_LINK_LIBRARIES "-Wl,--wrap=_unlink_r")
-set_property(TARGET ${COMPONENT_LIB} APPEND PROPERTY INTERFACE_LINK_LIBRARIES "-Wl,--wrap=_rename_r")
-set_property(TARGET ${COMPONENT_LIB} APPEND PROPERTY INTERFACE_LINK_LIBRARIES "-Wl,--wrap=_stat_r")
-set_property(TARGET ${COMPONENT_LIB} APPEND PROPERTY INTERFACE_LINK_LIBRARIES "-Wl,--wrap=mkdir")
-set_property(TARGET ${COMPONENT_LIB} APPEND PROPERTY INTERFACE_LINK_LIBRARIES "-Wl,--wrap=opendir")
-set_property(TARGET ${COMPONENT_LIB} APPEND PROPERTY INTERFACE_LINK_LIBRARIES "-Wl,--wrap=rmdir")
-set_property(TARGET ${COMPONENT_LIB} APPEND PROPERTY INTERFACE_LINK_LIBRARIES "-Wl,--wrap=access")
-
 #set_property(TARGET ${COMPONENT_LIB} APPEND PROPERTY INTERFACE_LINK_LIBRARIES "-Wl,--no-whole-archive -L ${COMPONENT_DIR}/ld -T lua_rtos.ld")
 
 # Force linker to link wrap functions
-set(extra_link_flags "-u _realloc_r")
-list(APPEND extra_link_flags "-u _malloc_r")
-list(APPEND extra_link_flags "-u _calloc_r")
-list(APPEND extra_link_flags "-u _open_r")
-# Force inclusion of __wrap__ implementations (needed in IDF v5.5 due to link order)
-list(APPEND extra_link_flags "-u __wrap__malloc_r")
-list(APPEND extra_link_flags "-u __wrap__realloc_r")
-list(APPEND extra_link_flags "-u __wrap__calloc_r")
-list(APPEND extra_link_flags "-u __wrap__open_r")
-list(APPEND extra_link_flags "-u _unlink_r")
-list(APPEND extra_link_flags "-u _rename_r")
-list(APPEND extra_link_flags "-u _stat_r")
-list(APPEND extra_link_flags "-u mkdir")
-list(APPEND extra_link_flags "-u opendir")
-list(APPEND extra_link_flags "-u rmdir")
-list(APPEND extra_link_flags "-u access")
-list(APPEND extra_link_flags "-u __wrap__stat_r")
-list(APPEND extra_link_flags "-u __wrap__unlink_r")
-list(APPEND extra_link_flags "-u __wrap__rename_r")
+set(extra_link_flags "")
+
+# (Lua-RTOS) See the syscall-shim note in notes/design-flaws.md: ONE list of
+# wrapped newlib entry points emits all three link flags per symbol
+# (--wrap, -u on the original, -u on the __wrap__ implementation — the -u
+# pair is needed in IDF v5.5 because of link order). Adding coverage for a
+# new entry point is one line here plus its __wrap__file.
+set(WRAPPED_SYSCALLS
+    _realloc_r
+    _malloc_r
+    _calloc_r
+    _open_r
+    _unlink_r
+    _rename_r
+    _stat_r
+    mkdir
+    opendir
+    rmdir
+    access
+)
+
+foreach(SYSCALL ${WRAPPED_SYSCALLS})
+    set_property(TARGET ${COMPONENT_LIB} APPEND PROPERTY INTERFACE_LINK_LIBRARIES "-Wl,--wrap=${SYSCALL}")
+    list(APPEND extra_link_flags "-u ${SYSCALL}")
+    list(APPEND extra_link_flags "-u __wrap_${SYSCALL}")
+endforeach()
 
 # Force linker to link drivers. It is required to use one of the public function of the driver
 list(APPEND extra_link_flags "-u adc_setup")

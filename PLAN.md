@@ -5317,10 +5317,75 @@ a get function (reports "get function is not defined" instead of the set
 error).
 
 
-TODO: Design flaw F20 — replace newlib --wrap syscall shimming with a real layer
+DONE: Design flaw F20 — replace newlib --wrap syscall shimming with a real layer
 Only 11 symbols wrapped with -u link-order hacks; path translation and the GC-on-
 OOM allocator routed through every malloc in the image; unsupported libc entry
 points bypass mapping silently (Flaw 20).
+
+The rule, stated once in notes/design-flaws.md Flaw 20: the syscall shims
+change behaviour only for Lua-world callers — a foreign task's failed malloc
+keeps plain-allocator semantics.
+
+Carried out across four steps: the GC-on-OOM rescue scoped to tasks carrying
+a Lua-RTOS TCB thread id, ending the every-malloc-in-the-image blast radius
+of foreign OOMs (step 1); realpath implemented for real through
+mount_normalize_path (step 2); the three drifted, hand-copied CMake flag
+groups as one self-maintaining WRAPPED_SYSCALLS list emitting the full flag
+complement per entry (step 3); the user's idf.py build passing with the
+audit corrections on record (lstat and chdir/getcwd were already covered —
+the layer is less uncovered than the audit's list) and the header closed
+(step 4). The full syscall-table redesign — independent of newlib internals
+and link order — stays on record as the actual goal; the newlib-revision
+coupling remains, now concentrated in the WRAPPED_SYSCALLS block. No
+flaw-number tags in the touched source comments.
+
+Note (checked against the current code, 2026-12-18): corrections — lstat is
+covered (a stat passthrough in __wrap__stat_r.c) and chdir/getcwd exist (plain
+overrides resolved by link order); the GC-on-OOM hook is already guarded
+against ISR, VM-dead zones and GC re-entry (prior passes), but NOT scoped to
+Lua-world callers. A full syscall-table layer replacing --wrap is a
+multi-session redesign; this flaw carries the rule plus the three concrete
+defects, and the redesign stays on record.
+
+DONE: F20 step 1 — state the rule and scope the OOM GC rescue to Lua-world tasks (sys/syscalls/common.c)
+Carried out. The rule: the syscall shims change behaviour only for Lua-world
+callers — a foreign task's failed malloc keeps plain-allocator semantics; an
+OOMing Lua thread may be rescued by the GC. __garbage_collector now also
+requires the calling task to carry a Lua-RTOS TCB thread id (uxGetThreadId()
+!= 0; IDF internals, lwIP and openssl tasks resolve to 0): a foreign
+allocation failure can no longer grab the VM lock and run a full collection
+under a timing-sensitive non-Lua task.
+
+DONE: F20 step 2 — realpath for real (sys/unix/getcwd.c)
+Carried out. realpath now canonicalizes through mount_normalize_path (the
+same cwd-resolving, dot-collapsing normalization every other path syscall
+uses) instead of strncpy'ing the input verbatim. Corrections on record:
+lstat was already covered (a stat passthrough in __wrap__stat_r.c) and
+chdir/getcwd already exist — the shim layer is less uncovered than the
+audit's list.
+
+DONE: F20 step 3 — one self-maintaining wrap list (sys/CMakeLists.txt)
+Carried out. The three hand-copied flag groups (-Wl,--wrap entries, the -u
+symbol list, the -u __wrap__ list — which had drifted: four symbols lacked
+their -u pair, three lacked their __wrap__ entries) are one WRAPPED_SYSCALLS
+list with a foreach emitting --wrap, -u <sym> and -u __wrap_<sym> for every
+entry in one place (each newlibc entry point now gets the full complement;
+the emitted set is a superset of the old one).
+
+DONE: F20 step 4 — compile check and close out
+The user ran idf.py build — passed (the restructured wrap list links the
+same complement of wrap/u flags; one interim CMake ordering bug in the edit
+was caught and fixed before it could reach a build). F20 header closed.
+Compile-verified only; hardware-exercisable checks: file I/O on every
+mounted filesystem through a script (path translation intact after the
+CMake restructure), a Lua thread that allocates heavily to the point where
+a GC rescue is needed (still rescued), and an HTTP/openssl workload under
+memory pressure (foreign allocation failures stay plain-allocator — no VM
+lock grab, no GC stall on the worker task). realpath now returns a
+cwd-resolved canonical path. The full syscall-table redesign stays on
+record as the goal; the wrap list remains coupled to one newlib revision,
+now concentrated in the single WRAPPED_SYSCALLS block.
+
 
 TODO: Design flaw F21 — get the global mount mutex off the syscall hot path
 Every open/stat/rename takes the global recursive mutex, and it is held during

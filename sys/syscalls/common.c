@@ -79,6 +79,15 @@ int __garbage_collector() {
         return -1;
     }
 
+    // (Lua-RTOS) See the syscall-shim note in notes/design-flaws.md: the
+    // rescue is for Lua-world callers only. A foreign task (IDF internals,
+    // lwIP, openssl — no Lua-RTOS TCB thread id) that runs out of memory
+    // keeps plain-allocator semantics; it must not grab the VM lock and
+    // run a full collection under a timing-sensitive non-Lua task.
+    if (!uxGetThreadId()) {
+        return -1;
+    }
+
     // Never run the GC from inside the GC
     if (__atomic_test_and_set(&gc_in_progress, __ATOMIC_ACQUIRE)) {
         return -1;

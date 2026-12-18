@@ -85,8 +85,26 @@ char *getcwd(char *buff, size_t size) {
 }
 
 char *realpath(const char *path, char *resolved) {
-    strncpy(resolved, path, PATH_MAX);
+    /* (Lua-RTOS) See the syscall-shim note in notes/design-flaws.md: the
+     * stub just strncpy'd the input — not even cwd-resolved. A real
+     * canonicalization through the same normalization every other path
+     * syscall uses (cwd-relative, dot-collapsing). */
+    char *npath;
+
+    if (!path || !resolved) {
+        errno = EFAULT;
+        return NULL;
+    }
+
+    npath = mount_normalize_path(path);
+    if (!npath) {
+        return NULL;
+    }
+
+    strncpy(resolved, npath, PATH_MAX);
     resolved[PATH_MAX] = '\0';
+
+    free(npath);
 
     return resolved;
 }

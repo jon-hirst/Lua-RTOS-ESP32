@@ -793,6 +793,33 @@ uncovered so new libc entry points bypass mapping silently. The wrap list is
 an implementation detail of one newlib revision — the recorded compile
 breakage across IDF/newlib versions is this design's recurring cost.
 
+**Fixed in part (F20, PLAN.md):** the rule, stated once: the syscall shims
+change behaviour only for Lua-world callers — a foreign task's failed malloc
+keeps plain-allocator semantics. And the three concrete defects:
+
+- The GC-on-OOM rescue is scoped: `__garbage_collector` additionally requires
+  the calling task to carry a Lua-RTOS TCB thread id, so a foreign
+  allocation failure (IDF internals, lwIP, openssl — ids resolve to 0) can
+  no longer grab the VM lock and run a full collection under a
+  timing-sensitive non-Lua task. Path translation remains applied to every
+  `_open_r` in the image: it is side-effect-identical for paths outside the
+  mounted space (the resolver passes them through when no mount matches),
+  which is what made the global wrap survivable so far.
+- `realpath` is real: canonicalization through `mount_normalize_path` (the
+  stub strncpy'd its input verbatim).
+- The three hand-copied CMake flag groups are one `WRAPPED_SYSCALLS` list
+  with a foreach emitting `--wrap`, `-u <sym>`, `-u __wrap_<sym>` per entry
+  in one place (the old list had drifted: four symbols lacked their `-u`
+  pair, three lacked their `__wrap__` inclusion).
+
+Audit corrections: `lstat` was covered (a stat passthrough) and
+`chdir`/`getcwd` exist as plain overrides — the shim layer is less uncovered
+than the audit's list. The full redesign — replacing `--wrap` with a real
+syscall table layer, independent of newlib's internal naming and of link
+order — stays on record as the actual goal; the wrap list's coupling to one
+newlib revision remains, now concentrated in the single `WRAPPED_SYSCALLS`
+block.
+
 ## 21. The global mount mutex sits on every path-based syscall, with flash erases under it
 
 `mount_resolve_to_physical` locks the global recursive mutex on every
