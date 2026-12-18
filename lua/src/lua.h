@@ -165,6 +165,21 @@ LUA_API void       (lua_close) (lua_State *L);
 LUA_API lua_State *(lua_newthread) (lua_State *L);
 LUA_API int        (lua_closethread) (lua_State *L, lua_State *from);
 
+/*
+** (Lua-RTOS) Tether this thread's C-call depth limit to the real size of
+** the host task's C stack it runs on: the limit becomes
+** min(LUAI_MAXCCALLS, bytes / bytes_per_level), floored so the error
+** machinery itself stays workable. 'bytes_per_level' is the estimated C
+** stack cost of one counter level — pick it per kind of call chain the
+** thread will host (plain nested C calls are far cheaper than a
+** nested-coroutine resume chain; see LUA_CSTACK_BYTES_PER_* in
+** luaconf_custom.h and the memory-limits note in notes/design-flaws.md). Call
+** it right after 'lua_newthread'/'luaL_newstate', before the thread runs
+** any code. Never raises the limit above the compiled-in default.
+*/
+LUA_API void       (lua_setcstackbytes) (lua_State *L, size_t bytes,
+		size_t bytes_per_level);
+
 LUA_API lua_CFunction (lua_atpanic) (lua_State *L, lua_CFunction panicf);
 
 

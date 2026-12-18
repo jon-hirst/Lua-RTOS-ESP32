@@ -446,6 +446,16 @@ int luaos_main (void) {
     return EXIT_FAILURE;
   }
 
+  // (Lua-RTOS) Tether the interpreter's C-call counter to its
+  // real task stack (CONFIG_LUA_RTOS_LUA_STACK_SIZE), at the plain
+  // nested-C-call cost per level: this is the state that hosts the parser
+  // and the REPL. At the default sizes the result caps at the compiled-in
+  // 200 (40960 / 200 > 200), so the interpreter's behaviour is unchanged;
+  // the call only documents the tether and protects a user who shrinks
+  // the interpreter stack in Kconfig.
+  lua_setcstackbytes(L, (size_t)CONFIG_LUA_RTOS_LUA_STACK_SIZE,
+                     LUA_CSTACK_BYTES_PER_LEVEL);
+
   //WHITECAT BEGIN
   uxSetLuaState(L);
   //WHITECAT END

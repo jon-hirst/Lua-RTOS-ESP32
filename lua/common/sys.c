@@ -43,6 +43,7 @@
  *
  */
 
+#include "sdkconfig.h"
 #include "sys.h"
 #include "lualib.h"
 #include "lauxlib.h"
@@ -82,6 +83,15 @@ lua_callback_t *luaS_callback_create(lua_State *L, int index) {
     // the callback reference each time the callback is executed.
     lua_State *TL = lua_newthread(L);
     int tref = luaL_ref(L, LUA_REGISTRYINDEX);
+
+    // (Lua-RTOS) A callback's Lua thread runs on the module's
+    // dispatcher task, which is created with CONFIG_LUA_RTOS_LUA_THREAD_
+    // STACK_SIZE (tmr_disp, ws_disp, coap_disp, mqtt disp: same full
+    // thread stack per the Flaw 10 rule). Tether the C-call depth
+    // counter to that real stack, at the measured resume-chain cost per
+    // level.
+    lua_setcstackbytes(TL, (size_t)CONFIG_LUA_RTOS_LUA_THREAD_STACK_SIZE,
+                       LUA_CSTACK_BYTES_PER_RESUME_LEVEL);
 
     // Copy callback function to thread
     lua_rawgeti(L, LUA_REGISTRYINDEX, cbref);

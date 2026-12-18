@@ -18,6 +18,8 @@
 
 
 #include "esp_heap_caps.h" // for MALLOC_CAP_8BITS and MALLOC_CAP_SPIRAM
+#include "esp_memory_utils.h" // for esp_ptr_external_ram
+#include "esp_rom_sys.h" // for esp_rom_printf in the OOM log
 
 /*
 ** This file uses only the official API of Lua.
@@ -1048,14 +1050,62 @@ LUALIB_API const char *luaL_gsub (lua_State *L, const char *s,
 }
 
 
+/*
+** (Lua-RTOS) Rate limit for the OOM diagnostic below.
+*/
+#define LUA_ALLOC_OOM_LOG_PERIOD	16
+
+
 void *luaL_alloc (void *ud, void *ptr, size_t osize, size_t nsize) {
-  UNUSED(ud); UNUSED(osize);
+  UNUSED(ud);
+  void *newptr;
+
   if (nsize == 0) {
     heap_caps_free(ptr);
     return NULL;
   }
-  else
-    return heap_caps_realloc(ptr, nsize, MALLOC_CAP_8BIT|MALLOC_CAP_SPIRAM);
+
+  newptr = heap_caps_realloc(ptr, nsize, MALLOC_CAP_8BIT|MALLOC_CAP_SPIRAM);
+  if (newptr != NULL)
+    return newptr;
+
+  /* The external pool (or the move into it) failed. Before giving up,
+     fall back to internal 8-bit RAM: the emergency-GC retry in luaM
+     calls this function again, but an emergency GC frees without
+     defragmenting the external heap, so on a fragmented PSRAM the
+     retry can fail forever even with internal RAM to spare. */
+  if (ptr != NULL && !esp_ptr_external_ram(ptr)) {
+    /* Old block is internal: resize it inside its own pool. (A
+       heap_caps_realloc with the SPIRAM cap wants to move it there;
+       that move is what failed.) */
+    newptr = heap_caps_realloc(ptr, nsize, MALLOC_CAP_8BIT);
+  }
+  else {
+    /* Old block external (or a fresh allocation): copy the content
+       into a new internal block, then release the external one. */
+    size_t copysize = (osize < nsize) ? osize : nsize;
+    newptr = heap_caps_malloc(nsize, MALLOC_CAP_8BIT);
+    if (newptr != NULL && ptr != NULL) {
+      memcpy(newptr, ptr, copysize);
+      heap_caps_free(ptr);
+    }
+  }
+
+  if (newptr == NULL) {  /* finally failed: make the pools visible */
+    static unsigned int oom_count = 0;
+    if ((oom_count++ % LUA_ALLOC_OOM_LOG_PERIOD) == 0) {
+      esp_rom_printf(
+        "[lua] OOM: %u-byte allocation failed; largest free block "
+        "ext %u int %u; free ext %u int %u\r\n",
+        (unsigned)nsize,
+        heap_caps_get_largest_free_block(MALLOC_CAP_8BIT|MALLOC_CAP_SPIRAM),
+        heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+        heap_caps_get_free_size(MALLOC_CAP_8BIT|MALLOC_CAP_SPIRAM),
+        heap_caps_get_free_size(MALLOC_CAP_8BIT));
+    }
+  }
+
+  return newptr;
 }
 
 

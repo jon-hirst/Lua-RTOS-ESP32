@@ -644,6 +644,17 @@ static int new_thread(lua_State* L, int run) {
 	// Create a new state, move function to it and store thread reference
 	thread->PL = L;
 	thread->L = lua_newthread(L);
+
+	// (Lua-RTOS) The thread runs on its own pthread with 'stack'
+	// bytes of C stack (default CONFIG_LUA_RTOS_LUA_THREAD_STACK_SIZE).
+	// Tether the Lua C-call depth counter to that real stack, at the
+	// measured resume-chain cost per level: with the compiled-in
+	// LUAI_MAXCCALLS=200 a 10 KB thread reached real C-stack exhaustion
+	// long before the counter tripped ("works in REPL, panics in
+	// thread" — the coroutine.lua sieve crashed this way).
+	lua_setcstackbytes(thread->L, (size_t)stack,
+	                   LUA_CSTACK_BYTES_PER_RESUME_LEVEL);
+
 	thread->thread_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 
 	lua_rawgeti(L, LUA_REGISTRYINDEX, thread->function_ref);

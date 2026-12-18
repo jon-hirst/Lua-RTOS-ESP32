@@ -64,6 +64,16 @@
 #endif
 
 
+/*
+** (Lua-RTOS) The C-call depth limit in force for thread 'L': the compiled-in
+** default unless 'lua_setcstackbytes' lowered it to match the real size of
+** the host task stack the thread runs on. 0 means "not yet set" (states
+** outside the normal creation path) and falls back to the default.
+*/
+#define getCcallmax(L)	((L)->cstack_max != 0 ? (unsigned)(L)->cstack_max \
+				              : (unsigned)LUAI_MAXCCALLS)
+
+
 /* type of protected functions, to be ran by 'runprotected' */
 typedef void (*Pfunc) (lua_State *L, void *ud);
 

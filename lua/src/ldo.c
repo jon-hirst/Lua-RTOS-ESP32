@@ -328,7 +328,7 @@ l_noret luaD_errerr (lua_State *L) {
 */
 int luaD_checkminstack (lua_State *L) {
   return ((stacksize(L) < MAXSTACK - BASIC_STACK_SIZE) &&
-          (getCcalls(L) < LUAI_MAXCCALLS - 2));
+          (getCcalls(L) < getCcallmax(L) - 2));
 }
 
 
@@ -472,10 +472,16 @@ int luaD_growstack (lua_State *L, int n, int raiseerror) {
     if (l_likely(newsize <= MAXSTACK)) {
       if (luaD_reallocstack(L, newsize, 0))
         return 1;  /* success */
-      /* OOM during stack growth: treat as stack overflow */
+      /* (Lua-RTOS) allocation failed: this is an out-of-memory error,
+         not deep recursion. Report a memory error instead of the
+         'stack overflow' label, so a fragmented external heap is not
+         misdiagnosed as runaway recursion. */
+      if (raiseerror)
+        luaM_error(L);  /* raise a memory error */
+      return 0;
     }
   }
-  /* stack overflow (or OOM treated as stack overflow) */
+  /* stack overflow (real: growth would cross MAXSTACK) */
   /* add extra size to be able to handle the error message */
   luaD_reallocstack(L, ERRORSTACKSIZE, 0);  /* try; ignore failure */
   if (raiseerror)
@@ -861,7 +867,7 @@ CallInfo *luaD_precall (lua_State *L, StkId func, int nresults) {
 l_sinline void ccall (lua_State *L, StkId func, int nResults, l_uint32 inc) {
   CallInfo *ci;
   L->nCcalls += inc;
-  if (l_unlikely(getCcalls(L) >= LUAI_MAXCCALLS)) {
+  if (l_unlikely(getCcalls(L) >= getCcallmax(L))) {
     checkstackp(L, 0, func);  /* free any use of EXTRA_STACK */
     luaE_checkcstack(L);
   }
@@ -1099,7 +1105,7 @@ LUA_API int lua_resume (lua_State *L, lua_State *from, int nargs,
     return resume_error(L, "cannot resume dead coroutine", nargs);
   old_lockdepth = L->vm_lock_depth;  /* (Lua-RTOS) after the early returns */
   L->nCcalls = (from) ? getCcalls(from) : 0;
-  if (getCcalls(L) >= LUAI_MAXCCALLS)
+  if (getCcalls(L) >= getCcallmax(L))
     return resume_error(L, "C stack overflow", nargs);
   L->nCcalls++;
   luai_userstateresume(L, nargs);

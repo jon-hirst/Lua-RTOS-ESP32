@@ -73,7 +73,9 @@ CallInfo *luaE_extendCI (lua_State *L) {
   lua_assert(L->ci->next == NULL);
   ci = cast(CallInfo *, luaM_realloc_(L, NULL, 0, sizeof(CallInfo)));
   if (l_unlikely(ci == NULL))
-    luaG_runerror(L, "stack overflow");  /* OOM allocating call frame */
+    luaM_error(L);  /* OOM allocating call frame: a memory error, not
+                       'stack overflow' (see the memory-limits note in
+                       notes/design-flaws.md) */
   lua_assert(L->ci->next == NULL);
   L->ci->next = ci;
   ci->previous = L->ci;
@@ -124,24 +126,56 @@ void luaE_shrinkCI (lua_State *L) {
 
 
 /*
-** Called when 'getCcalls(L)' larger or equal to LUAI_MAXCCALLS.
-** If equal, raises an overflow error. If value is larger than
-** LUAI_MAXCCALLS (which means it is handling an overflow) but
-** not much larger, does not report an error (to allow overflow
+** Called when 'getCcalls(L)' larger or equal to 'getCcallmax(L)'.
+** If equal, raises an overflow error. If value is larger than the
+** limit (which means it is handling an overflow) but not much
+** larger, does not report an error (to allow overflow
 ** handling to work).
 */
 void luaE_checkcstack (lua_State *L) {
-  if (getCcalls(L) == LUAI_MAXCCALLS)
+  unsigned lmax = getCcallmax(L);
+  unsigned margin = lmax / 10;
+  if (margin < 4)
+    margin = 4;  /* small tethered limits still get overflow headroom
+                    (integer max/10*11 would round to 0 for max < 10) */
+  if (getCcalls(L) == lmax)
     luaG_runerror(L, "C stack overflow");
-  else if (getCcalls(L) >= (LUAI_MAXCCALLS / 10 * 11))
+  else if (getCcalls(L) >= lmax + margin)
     luaD_errerr(L);  /* error while handling stack error */
 }
 
 
 LUAI_FUNC void luaE_incCstack (lua_State *L) {
   L->nCcalls++;
-  if (l_unlikely(getCcalls(L) >= LUAI_MAXCCALLS))
+  if (l_unlikely(getCcalls(L) >= getCcallmax(L)))
     luaE_checkcstack(L);
+}
+
+
+/*
+** (Lua-RTOS) Tether the C-call depth limit to the real size of the host
+** task's C stack: the compiled-in counter (LUAI_MAXCCALLS) assumes a C
+** stack this RTOS never checked, so on a 10 KB Lua thread the real stack
+** was exhausted long before the counter tripped ("works in REPL, panics
+** in thread"), and there was no limit small enough to be worth anything.
+** Call 'lua_setcstackbytes' right after thread creation with the host
+** task stack size and the per-level cost class it will host; the limit
+** never rises above LUAI_MAXCCALLS. See the memory-limits note in
+** notes/design-flaws.md.
+*/
+LUA_API void lua_setcstackbytes (lua_State *L, size_t bytes,
+                                 size_t bytes_per_level) {
+  unsigned limit;
+  if (bytes_per_level == 0)
+    bytes_per_level = 1;  /* no division by zero, and the cap rules */
+  if (bytes < 2 * bytes_per_level)
+    limit = 10;  /* very small stack: keep the error machinery runnable */
+  else {
+    limit = (unsigned)(bytes / bytes_per_level);
+    if (limit > (unsigned)LUAI_MAXCCALLS)
+      limit = LUAI_MAXCCALLS;  /* never relax the compiled-in default */
+  }
+  L->cstack_max = (unsigned short)limit;
 }
 
 
@@ -231,6 +265,9 @@ static void preinit_thread (lua_State *L, global_State *g) {
   L->nci = 0;
   L->twups = L;  /* thread has no upvalues */
   L->nCcalls = 0;
+  L->cstack_max = LUAI_MAXCCALLS;  /* (Lua-RTOS) compiled-in default until
+                                      'lua_setcstackbytes' tethers it to
+                                      the host task stack */
   L->errorJmp = NULL;
   L->hook = NULL;
   L->hookmask = 0;
@@ -290,6 +327,11 @@ LUA_API lua_State *lua_newthread (lua_State *L) {
   L1->basehookcount = L->basehookcount;
   L1->hook = L->hook;
   resethookcount(L1);
+  /* (Lua-RTOS) a coroutine runs on the task that resumes it, so inherit
+     the C-call limit tethered to the creating thread's host stack; the
+     RTOS layer can still override it (lua_setcstackbytes) when it knows
+     this thread runs on a different task (dispatcher callbacks). */
+  L1->cstack_max = L->cstack_max;
   /* initialize L1 extra space */
   memcpy(lua_getextraspace(L1), lua_getextraspace(mainthread(g)),
          LUA_EXTRASPACE);

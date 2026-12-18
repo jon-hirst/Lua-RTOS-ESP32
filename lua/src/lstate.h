@@ -300,6 +300,12 @@ struct lua_State {
   volatile lua_Hook hook;
   ptrdiff_t errfunc;  /* current error handling function (stack index) */
   l_uint32 nCcalls;  /* number of nested non-yieldable or C calls */
+  unsigned short cstack_max;  /* (Lua-RTOS) C-call depth limit in force for
+                                 this thread, tethered to the real size of
+                                 its host task's C stack by
+                                 'lua_setcstackbytes' (0 = LUAI_MAXCCALLS);
+                                 see the memory-limits note in
+                                 notes/design-flaws.md */
   int oldpc;  /* last pc traced */
   int nci;  /* number of items in 'ci' list */
   int basehookcount;

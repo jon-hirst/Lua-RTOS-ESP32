@@ -4417,11 +4417,123 @@ observe notification (no longer runs Lua on the 4 KB observe task), and
 dispatch under queue pressure (drops are logged, counters not corrupted,
 callbacks still freed exactly once via the holds).
 
-TODO: Design flaw F11 — real memory-limit reporting and tethered limits
+DONE: Design flaw F11 — real memory-limit reporting and tethered limits
 OOM during stack/CallInfo growth is reported as "stack overflow" (three
 conditions share one label); LUAI_MAXCCALLS=200 untethered from real 40 KB /
 10 KB / 2 KB task stacks; no internal-RAM fallback for the PSRAM-only allocator
 and emergency GC cannot defragment external heap (Flaw 11).
+
+The rule, stated once: an allocation failure is a memory error and never a
+stack-overflow label, and the Lua C-call depth counter only trips at a limit
+derived from the real C stack of the host task. Carried out across four steps:
+oom during value-stack and CallInfo growth raises "not enough memory" instead
+of the mislabeled "stack overflow" (step 1); every lua_State carries a
+cstack_max tethered to its host task stack — threads and callback dispatcher
+threads at the measured Xtensa resume-chain cost (limit 6 on the 10 KB
+default), the interpreter left at the compiled-in 200 (step 2); luaL_alloc
+falls back to internal 8-bit RAM when the external-pool realloc fails, with a
+rate-limited esp_rom_printf OOM diagnostic showing both pools (step 3); the
+rule and the fix summary plus residuals (interpreter resume depth, bluetooth
+scan_cb TL, no PSRAM defragmentation) are documented in notes/design-flaws.md
+Flaw 11 (step 4). Note: step 1 deliberately reverses the older top-of-file
+PLAN.md fix that mapped OOM onto "stack overflow" to pass coroutine.lua; the
+design-flaws audit superseded that decision. At the user's request the
+"(Lua-RTOS, Flaw 11)" tags were removed from the edited source files' comments
+(see the memory-limits note in notes/design-flaws.md wording kept).
+
+DONE: F11 step 1 — disentangle error reporting in stack/CallInfo growth (lua/src/ldo.c, lua/src/lstate.c)
+Carried out. luaD_growstack (ldo.c:472-487): when the value-stack realloc to a
+legitimate new size fails, it now raises a memory error (luaM_error → LUA_ERRMEM
+→ the preregistered "not enough memory" message, no allocation needed) instead
+of falling through to the "stack overflow" raise; with raiseerror=0 it returns 0
+as before (only caller: lua_checkstack). The real-overflow path — newsize
+crossing MAXSTACK — is unchanged: ERRORSTACKSIZE realloc first, then
+"stack overflow". This matches the existing convention inside luaD_reallocstack
+itself, whose raiseerror path was already a memory error (ldo.c:438).
+luaE_extendCI (lstate.c:74-78): OOM allocating a CallInfo frame now raises
+luaM_error instead of luaG_runerror("stack overflow"). Message-specific
+on-device tests are unaffected: the errors.lua/api.lua "stack overflow" message
+assertions sit under `if not _soft`, genuine real-overflow keeps the exact
+"stack overflow" label, and the memory-limit loop accepts either text
+(api.lua:978, "memory" or "overflow"). Note: this deliberately reverses the
+older top-of-file PLAN.md fix that mapped OOM to "stack overflow" to pass
+coroutine.lua; the F11 audit superseded that decision.
+
+DONE: F11 step 2 — per-state C-call limit tethered to the real task stack (lua/src/lstate.{c,h}, lua/src/ldo.{c,h}, lua/src/lua.h, lua/modules/sys/thread.c, lua/common/sys.c, lua/common/luaconf_custom.h, lua/modules/sys/lua_adds.inc)
+Carried out. New per-lua_State field `cstack_max` (lstate.h), defaulted to the
+compiled-in LUAI_MAXCCALLS in preinit_thread and inherited by coroutines in
+lua_newthread (a coroutine runs on the task that resumes it, so it must not get
+a fresh default; the RTOS layer can still override after creation, as the
+callback threads below do). New public `lua_setcstackbytes(L, bytes,
+bytes_per_level)` (lua.h/lstate.c): limit = min(LUAI_MAXCCALLS, bytes /
+bytes_per_level), floored at 10 for very small stacks, never raised above the
+default. Every counter read now goes through the per-state limit: ldo.h
+`getCcallmax(L)`, used in luaE_checkcstack, luaE_incCstack, checkminstack,
+ccall and the lua_resume limit check. Host (non-RTOS) builds are untouched:
+setcstackbytes is never called there, so states keep the compiled-in default
+(200 stock, 180 under ltests).
+
+RTOS wiring (three creation sites, each passsing the divisor matching the call
+chains that state can host):
+- `thread.start`/`thread.create` (thread.c): per-thread `stack` argument,
+  resume divisor LUA_CSTACK_BYTES_PER_RESUME_LEVEL = 1536 → 10240-byte default
+  thread stacks limit to 6 nested C/resume levels.
+- `luaS_callback_create` (lua/common/sys.c): callback Lua threads run on the
+  module dispatcher tasks (tmr_disp/ws_disp/coap_disp/mqtt, all created with
+  CONFIG_LUA_RTOS_LUA_THREAD_STACK_SIZE per the Flaw 10 rule): same divisor
+  against CONFIG_LUA_RTOS_LUA_THREAD_STACK_SIZE. sys.c gained
+  #include "sdkconfig.h".
+- interpreter main state (lua_adds.inc luaos_main): CONFIG_LUA_RTOS_LUA_STACK_
+  SIZE at the plain divisor LUA_CSTACK_BYTES_PER_LEVEL = 200 → 40960/200 caps
+  at 200, so interpreter behaviour is unchanged (the parser keeps its depth).
+  Both divisors live in luaconf_custom.h with the rationale: one nested
+  C-call level is cheap (~200 B), one nested-coroutine resume level costs
+  ~1172 B marginal + ~1.8 KB base + ~1 KB task overhead on Xtensa (measured:
+  coroutine.lua sieve, 22 levels ≈ 27.6 KB — the C-stack crash at the top of
+  PLAN.md); 1536 was chosen so the derived limit actually fits inside the
+  10 KB thread stack (6 levels ≈ 7 KB + base + overhead). A single counter
+  covers both cost classes, so tethering uses the worst case: deep plain-C
+  nesting (>6 levels) on a thread now stops with a clean "C stack overflow"
+  instead of running past the stack edge. luaE_checkcstack's errerr margin
+  (`max/10*11`) gains an absolute floor of 4 — for small limits like 6 the
+  old expression rounded to 0 and would have declared every overflow-handling
+  entry an "error in error handling".
+
+Known residuals, documented not fixed: (1) the interpreter's limit stays at
+the compiled-in 200, so coroutine nests deeper than ~32 on the interpreter
+task (40960-byte stack) are still protected by stack size only — one counter
+cannot express both the parser's need for depth and the resume cost; a
+separate resume-depth counter is the future fix. (2) bluetooth.c's scan_cb
+creates its own TL lua_newthread and runs it inline on the NimBLE stack task —
+outside step 2's scope (its inherited limit is the compiled-in 200); that site
+is a Flaw 10-class case, to be handled when Flaw 10 is extended.
+
+DONE: F11 step 3 — internal-RAM fallback and OOM diagnostics in the allocator (lua/src/lauxlib.c)
+Carried out. luaL_alloc: after the external-pool heap_caps_realloc
+(MALLOC_CAP_8BIT|MALLOC_CAP_SPIRAM) fails, it falls back to internal 8-bit
+RAM — a fresh heap_caps_malloc(MALLOC_CAP_8BIT) + memcpy(min(osize,nsize)) +
+heap_caps_free for an external (or new) block, and a plain in-pool
+heap_caps_realloc for a block already in internal RAM (whose caps-move into
+SPIRAM is precisely what failed). The osize argument keeps its lmem.h contract
+(real old size for non-NULL blocks), so the copy is exact. Both attempts run
+inside frealloc, so luaM's emergency-GC try-again path automatically gets the
+second pool. A final failure logs one rate-limited line (first attempt, then
+every 16th) with the requested size and the largest-free-block and free-size
+of both pools, via esp_rom_printf (no stdio, no malloc — the stderr FILE-lock
+was already a crash class). lauxlib.c gained the esp_memory_utils.h and
+esp_rom_sys.h includes; esp_hw_support and esp_rom are already in the lua
+component's PRIV_REQUIRES. Emergency GC still cannot defragment the external
+heap — documented in design-flaws.md, mitigated (not fixed) by the fallback.
+
+DONE: F11 step 4 — compile check and close out
+The user ran idf.py build — passed. F11 header closed. Compile-verified only;
+hardware-exercisable checks: deep Lua recursion inside a thread now stops with
+a clean "C stack overflow" instead of corrupting the pthread stack (the
+coroutine.lua sieve class of crash), a fragmented-PSRAM OOM reports "not
+enough memory" instead of the misdiagnosed "stack overflow", an allocation
+when the external pool is exhausted lands in internal RAM, and a hard OOM
+prints the one-line dual-pool diagnostic (ext/int largest-free-block and free
+size) once every 16 failures.
 
 TODO: Design flaw F12 — one mutex primitive with a stated per-function rule
 Four locking primitives, per-driver choice; the generic mtx wrapper's ISR branch

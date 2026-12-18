@@ -373,6 +373,57 @@ C-stack cost that is never checked against the real per-task stacks: 40 KB
 exhaustion is reached before the counter trips on threads and it trips far too
 early to matter elsewhere. "Works in REPL, panics in thread" is structural.
 
+**Fixed (F11, PLAN.md):** the rule is now: an allocation failure is a memory
+error and never a stack-overflow label; the C-call counter only trips at a
+limit derived from the real host-task stack. Three pieces:
+
+1. Error reporting — `luaD_growstack` raises a memory error (`luaM_error`,
+   the preregistered "not enough memory") when the value-stack realloc to a
+   legitimate size fails, instead of falling through to "stack overflow";
+   `luaE_extendCI` does the same for CallInfo OOM. Only real overflow (new
+   size crossing MAXSTACK, or the C-call counter trip) keeps the
+   "stack overflow"/"C stack overflow" labels. This deliberately reverses the
+   earlier PLAN.md workaround that mapped OOM onto "stack overflow" to pass
+   coroutine.lua.
+
+2. Tethered C-call limit — each `lua_State` carries `cstack_max` (default
+   LUAI_MAXCCALLS, set in `preinit_thread`, inherited by coroutines in
+   `lua_newthread` since a coroutine runs on the task that resumes it), read
+   everywhere through `getCcallmax(L)` (lstate.c `luaE_checkcstack`,
+   `luaE_incCstack`; ldo.c `checkminstack`, `ccall`, `lua_resume`). Public
+   `lua_setcstackbytes(L, bytes, bytes_per_level)` sets it: limit =
+   min(LUAI_MAXCCALLS, bytes/bytes_per_level), floored at 10. RTOS wiring:
+   threads (`thread.start/create`, per-thread `stack` × 1536 B/resume level →
+   limit 6 on the 10 KB default), callback Lua threads (`luaS_callback_create`
+   × 1536 against CONFIG_LUA_RTOS_LUA_THREAD_STACK_SIZE → 6 — the dispatcher
+   tasks all run the full thread stack per the Flaw 10 rule), interpreter
+   main state (CONFIG_LUA_RTOS_LUA_STACK_SIZE × 200 B/plain C level → caps at
+   200, unchanged). Divisors in `luaconf_custom.h`: a resume level costs
+   ~1172 B marginal + ~1.8 KB base + ~1 KB task overhead on Xtensa (measured,
+   coroutine.lua sieve); 1536 keeps the derived limit inside the 10 KB stack
+   (6 ≈ 7 KB + base). `luaE_checkcstack`'s errerr margin (`max/10*11`) gained
+   an absolute floor of 4, because for small limits like 6 the integer
+   expression rounds to 0. One counter covers both cost classes, so deep
+   plain-C nesting (>6 levels) on a thread now stops cleanly instead of
+   running past the stack edge; host builds are untouched (never tethered).
+   Residuals: the interpreter keeps the compiled-in 200 (the parser needs the
+   depth), so coroutine nests beyond ~32 in the REPL are bounded only by the
+   40 KB stack; a separate resume-depth counter is the future fix.
+   bluetooth.c's scan_cb builds its own TL and runs it inline on the NimBLE
+   stack task — a Flaw 10-class site, out of scope here.
+
+3. Allocator fallback — `luaL_alloc` (lauxlib.c) was SPIRAM-only; a failed
+   move into the external pool now falls back to internal 8-bit RAM (new
+   block + memcpy + free; an internal block resizes inside its own pool), so
+   a fragmented external heap no longer starves allocation while internal RAM
+   has room, and the emergency-GC retry gets a second pool to land in. The
+   final failure logs (rate-limited, one line per 16) the largest free block
+   and free size of each pool — using `esp_rom_printf`, not stdio, because
+   the FILE-lock/stdout machinery has already been a crash class here. The
+   standing limit stands documented: emergency GC frees but cannot
+   defragment the external heap; the fallback mitigates, defragmentation
+   still does not exist.
+
 ## 12. Mutex discipline is a zoo with an unsound ISR branch
 
 Four locking primitives (pthread recursive mutex, hand-made FreeRTOS recursive

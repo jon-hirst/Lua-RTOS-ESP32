@@ -9,6 +9,37 @@
 #include <stdint.h>
 
 #define LUA_OS_VER "beta 0.1"
+
+/*
+ * (Lua-RTOS) Estimated bytes of host-task C stack consumed per
+ * increment of the Lua C-call counter, by kind of call chain.
+ *
+ *   - One nested C-call level (ccall -> luaD_precall -> luaV_execute, or
+ *     a C function body): cheap.
+ *   - One nested-coroutine level (lua_resume -> resume -> luaV_execute,
+ *     each with a jmp_buf): expensive — measured on Xtensa at ~1172
+ *     bytes/level marginal plus ~1.8 KB of base frames and ~1 KB of
+ *     task/pthread overhead (coroutine.lua sieve: 22 levels ~ 27.6 KB,
+ *     the C-stack crash at the top of PLAN.md). Rounded up so that
+ *     (stack - base - overhead) / LEVEL stays inside the real stack,
+ *     with the derived limits coming out as: 10240 -> 6, 40960 -> 26.
+ *
+ * A thread's C-call limit is set from the real host task stack size with
+ * the divisor matching what that thread hosts:
+ *   - Lua threads (thread.start/thread.create) and callback threads
+ *     (dispatcher tasks) can host resume chains: the resume divisor.
+ *   - The interpreter main state hosts the parser and plain C nesting:
+ *     the plain divisor (and at the default 40960-byte interpreter stack
+ *     the result caps at the compiled-in 200, so nothing changes there).
+ *
+ * Both are overridable on the compiler command line.
+ */
+#if !defined(LUA_CSTACK_BYTES_PER_LEVEL)
+#define LUA_CSTACK_BYTES_PER_LEVEL          200
+#endif
+#if !defined(LUA_CSTACK_BYTES_PER_RESUME_LEVEL)
+#define LUA_CSTACK_BYTES_PER_RESUME_LEVEL   1536
+#endif
 	
 #if CONFIG_LUA_RTOS_LUA_USE_LOCKS && !CONFIG_LUA_RTOS_LUA_USE_JIT_BYTECODE_OPTIMIZER
 	void LuaLock(lua_State *L);
