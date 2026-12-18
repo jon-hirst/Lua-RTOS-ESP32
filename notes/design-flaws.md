@@ -443,6 +443,33 @@ framework rule. pwm, gpio, encoder and most chip drivers have none.
 - RMT per-channel mutexes are lazily created with a non-atomic
   check-then-init (`rmt.c:430-432,553-555`).
 
+**Fixed (F12, PLAN.md):** the rule, stated once in `sys/sys/mutex.h`: the
+generic mtx wrapper is the project's task-context mutex and nothing else —
+task context only, `MTX_DEF`/`MTX_RECURSE` are the only valid opts, and an
+ISR branch can never be the fix (`xSemaphoreTakeFromISR` on a held semaphore
+silently protects nothing, so `sys/sys/mutex.c`'s old ISR paths were dead,
+unsound code — verified no current caller runs it in ISR context).
+`mtx_init` with an unknown opts value, and any wrapper call in ISR context,
+now panic with a "mutex misuse" message instead of silently protecting
+nothing. ISR-safe producers keep using `portENTER_CRITICAL_ISR`
+(gpio_debouncing) and ISR→task queues (the Flaw 10/13 machinery). Also: the
+four-primitive zoo (pthread, hand-made semaphores, wrapper, portMUX) is a
+migration effort, not this flaw's concrete defects — documented, not
+converted here.
+
+- SPI `spi_master_op` (the core under every `spi_ll_transfer`/`spi_ll_bulk_*`)
+  now takes the (recursive) bus mutex itself, so a single-shot transfer is
+  safe on its own while sequence-style callers (`select … ops … deselect`)
+  re-take it recursively; the rule is stated at the lock helpers. Audit
+  correction: `spi_set_speed` did lock (the public entry locks on behalf of
+  the ll callee).
+- RMT: all per-channel mutexes are created unconditionally at device-table
+  creation; the setup paths' conditional creation and the teardown's
+  `mtx_destroy` are both gone, so a channel mutex has no conditional path
+  left and lives for the life of the driver. Audit correction: the lazy
+  sites ran inside the global RMT mutex and were serialized rather than
+  racy; the real defect was the fragile conditional init/destroy pair.
+
 ## 13. ISR→task callback machinery is re-invented six times, with unowned argument lifetimes
 
 uart, sensor, timer, encoder, gpio_debouncing, and rmt each hand-roll their own

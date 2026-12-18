@@ -197,6 +197,19 @@ static void spi_init() {
     }
 }
 
+/*
+ * RULE (Lua-RTOS): the bus mutex serializes every access to an SPI unit:
+ * its registers (spi_master_op), its device table (spi_ll_setup, pin_map,
+ * unsetup) and its per-device CS/registers switch (spi_ll_select/deselect).
+ * The mutex is recursive, so two locking styles coexist by design and are
+ * both sound:
+ *   - sequence style: spi_ll_select ... ops ... spi_ll_deselect (the CS must
+ *     stay asserted across the whole transaction);
+ *   - single-shot style: one spi_ll_transfer / spi_ll_bulk_* call, which
+ *     takes the mutex itself.
+ * A public driver_error entry (spi_set_speed, spi_get_speed) locks on
+ * behalf of its spi_ll_* callee.
+ */
 static void spi_lock(uint8_t unit) {
     xSemaphoreTakeRecursive(spi_bus[spi_idx(unit)].mtx, portMAX_DELAY);
 }
@@ -277,6 +290,11 @@ static void spi_master_op(int deviceid, uint32_t word_size,
         uint32_t len, uint8_t *in, uint8_t *out) {
     int unit = (deviceid & 0xff00) >> 8;
     int device = (deviceid & 0x00ff);
+
+    // Every transfer secures the bus itself (rule above): a caller using
+    // the select..deselect sequence style re-takes it recursively, a
+    // single-shot caller gets the bus exclusively for this op.
+    spi_lock(unit);
 
     if (!spi_bus[spi_idx(unit)].device[device].dma) {
         // SPI hardware registers index
@@ -404,6 +422,8 @@ static void spi_master_op(int deviceid, uint32_t word_size,
             free(nbin);
         }
     }
+
+    spi_unlock(unit);
 }
 
 static void spi_ll_save_registers(int unit, int device) {

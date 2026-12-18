@@ -4535,11 +4535,89 @@ when the external pool is exhausted lands in internal RAM, and a hard OOM
 prints the one-line dual-pool diagnostic (ext/int largest-free-block and free
 size) once every 16 failures.
 
-TODO: Design flaw F12 — one mutex primitive with a stated per-function rule
+DONE: Design flaw F12 — one mutex primitive with a stated per-function rule
 Four locking primitives, per-driver choice; the generic mtx wrapper's ISR branch
 is a silent no-op (xSemaphoreTakeFromISR fails on a taken semaphore) and misused
 opts create nothing; SPI locking is an implicit external protocol only; RMT
 per-channel mutexes use non-atomic check-then-init (Flaw 12).
+
+The rule, stated once in sys/sys/mutex.h: the generic mtx wrapper is the
+project's task-context mutex and nothing else — task context only, MTX_DEF /
+MTX_RECURSE are the only valid opts, and an ISR branch can never be the fix
+(an xSemaphoreTakeFromISR on a held semaphore silently protects nothing);
+ISR-safe producers use portENTER_CRITICAL_ISR and ISR→task queues (the
+Flaw 10/13 machinery). Misuse panics.
+
+Carried out across four steps: the wrapper hardening with misuse panics
+(step 1, after verifying no current caller runs it in ISR context); every SPI
+transfer/bulk op self-secures the bus mutex, with the rule and its two
+locking styles (sequence vs single-shot) stated at the lock helpers (step 2);
+RMT per-channel mutexes created unconditionally at device-table creation with
+both conditional halves (lazy init + teardown destroy) removed (step 3); the
+rule, both fixes, two audit corrections (spi_set_speed did lock; RMT lazy
+init was serialized by the global RMT mutex — the real defect was the
+conditional init/destroy pair), and the note that the four-primitive zoo is
+a separate migration effort, all recorded in notes/design-flaws.md Flaw 12
+(step 4); the user's idf.py build passed and the header closed.
+
+DONE: F12 step 1 — harden the generic mtx wrapper and state its per-function rule (sys/sys/mutex.c, sys/sys/mutex.h)
+Carried out. Verified first that no current caller runs the wrapper in ISR
+context (sensor and gpio_debouncing use their own portENTER_CRITICAL_ISR/
+xPortInIsrContext patterns; every wrapper user is task context), so the ISR
+branches were dead, unsound code. mutex.c: the ISR branches of lock/trylock/
+unlock/destroy and init now panic via mtx_misused() (ISR context panics with
+the site name, no formatting; task context formats a "mutex misuse: <what>"
+message); mtx_init panics on any opts other than MTX_DEF/MTX_RECURSE instead
+of silently creating nothing; MTX_DEF init keeps its initial Give; destroy
+drops the give-then-delete dance and just vSemaphoreDelete + NULLs the handle
+(give-then-delete was itself a use-after-delete risk with a racing holder).
+mutex.h states the rule block: this wrapper is the project's task-context
+mutex and nothing else; an ISR branch can never be a real fix; ISR-safe
+producers use portENTER_CRITICAL_ISR and ISR→task queues (Flaw 10/13
+machinery); a driver needing task/ISR exclusion uses a critical section.
+
+DONE: F12 step 2 — SPI locking: state the rule and make each bus op self-secure (sys/drivers/spi.c)
+Carried out. spi_master_op — the core under every spi_ll_transfer / spi_ll_
+bulk_* — now takes and releases the bus mutex itself ( spi_lock/spi_unlock at
+entry/exit, single exit, no early returns): a single-shot transfer is no
+longer safe only by virtue of the select..deselect protocol its caller was
+expected to follow, while sequence-style callers (select ... ops ... deselect,
+as every display/adc driver does) re-take the mutex recursively, so the CS
+window keeps working unchanged. The mutex was already recursive, so no caller
+changes. The rule is stated at the lock helpers: the bus mutex serializes
+every access to a unit (registers, device table, CS/registers switch); two
+locking styles coexist by design (sequence vs single-shot); a public
+driver_error entry (spi_set_speed/spi_get_speed) locks on behalf of its
+spi_ll_* callee — which already covered set_speed, contrary to the audit
+line. spi_tranfer_sanity_checks stays lock-free (read-only of an already
+built table).
+
+DONE: F12 step 3 — RMT: create per-channel mutexes eagerly (sys/drivers/rmt.c)
+Carried out. All per-channel mutexes are created in rmt_create_devices
+(device-table creation) — one unconditional init per channel — the two lazy
+"if (!mtx_inited()) mtx_init()" sites in rmt_setup_rx/rmt_setup_tx are gone,
+and rmt_internal_unsetup no longer destroys the per-channel mutex (that
+destroy existed only to balance the lazy creation; both halves of the pair
+were conditional paths that had to stay in lockstep). Creation and lifetime
+are now racefree-by-construction: nothing can observe a channel without its
+mutex, and nothing can destroy a mutex a later setup expects. Correction to
+the audit line, noted on the record: the lazy check-then-init sites ran
+inside the global RMT mutex (mtx_lock(&mtx) at setup entry), so they were
+serialized rather than racy — the real defects were the fragile conditional
+init/destroy pair and its invariant ("a channel's mutex may not exist yet"),
+which the audit's class also covers. devices[] itself was always created
+under the same global lock.
+
+DONE: F12 step 4 — compile check and close out
+The user ran idf.py build — passed. F12 header closed. Compile-verified only;
+hardware-exercisable checks: two Lua threads doing single-shot
+spi.transfer/spi.bulk_* on the same unit now serialize correctly even without
+a select..deselect wrapper (the display/adc sequence style keeps its CS
+window), a misconfigured opts value or any mutex call from ISR context stops
+at a "mutex misuse" panic instead of silently protecting nothing, and an RMT
+setup/unsetup/setup cycle on the same channel re-enters with its channel
+mutex present (no conditional create/destroy left).
+
 
 TODO: Design flaw F13 — one deferred-callback primitive with owned argument lifetimes
 Six hand-rolled ISR→task queue+task machineries (uart, sensor, timer, encoder,

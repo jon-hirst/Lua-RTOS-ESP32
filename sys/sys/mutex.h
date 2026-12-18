@@ -51,6 +51,27 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
+/*
+ * RULE (Lua-RTOS): this wrapper is the project's task-context mutex, and
+ * nothing else. Per function:
+ *
+ *   - mtx_inited: task or setup context, lock != 0 means created.
+ *   - mtx_init:   opts is MTX_DEF (binary, blocking, initial-given) or
+ *                 MTX_RECURSE (recursive); anything else panics — a mutex
+ *                 configured wrong protects nothing, so fail loudly.
+ *   - mtx_lock / mtx_trylock / mtx_unlock: task context ONLY. A call from
+ *                 ISR context panics: xSemaphoreTakeFromISR on a held
+ *                 semaphore silently protects nothing, so an ISR branch
+ *                 can never be a real fix.
+ *   - mtx_destroy: task context only; deletes the semaphore.
+ *
+ * Mutexes never serialize ISR access. ISR-safe producers use
+ * portENTER_CRITICAL_ISR (as gpio_debouncing does) and hand off through
+ * ISR→task queues (the Flaw 10/13 dispatcher machinery); a driver that
+ * needs exclusion between a task and its own ISR uses a critical section,
+ * not a wrapper mutex.
+ */
+
 struct mtx {
     SemaphoreHandle_t lock;
     int opts;

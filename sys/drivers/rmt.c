@@ -245,8 +245,12 @@ static void rmt_internal_unsetup(int deviceid) {
         // Free device
         devices[channel].pin = -1;
 
-        // Destroy channel mtx
-        mtx_destroy(&devices[channel].mtx);
+		// The per-channel mutex is NOT destroyed here: mutexes are created
+		// unconditionally in rmt_create_devices and live for the life of
+		// the driver, so the next setup sees the expected state (the old
+		// lazy creation existed only to balance this destroy, and each
+		// half of that pair was a conditional path that had to stay in
+		// lockstep).
 	}
 }
 
@@ -288,6 +292,14 @@ static int rmt_create_devices() {
 
         for (i = CPU_FIRST_RMT_CH; i < CPU_LAST_RMT_CH; i++) {
             devices[i].pin = -1;
+
+            // Every channel mutex is created here, once, at device-table
+            // creation. The setup paths no longer do a conditional
+            // "if (!mtx_inited()) mtx_init()", and the teardown no longer
+            // destroys the mutex: creation and lifetime have no
+            // conditional path left to audit, and nothing can observe a
+            // channel without its mutex.
+            mtx_init(&devices[i].mtx, NULL, NULL, 0);
         }
     }
 
@@ -435,10 +447,9 @@ driver_error_t *rmt_setup_rx(int pin, rmt_pulse_range_t range, rmt_filter_ticks_
     	goto fail;
     }
 
-    // Create mutex for channel, if not yet created
-    if (!mtx_inited(&devices[channel].mtx)) {
-        mtx_init(&devices[channel].mtx, NULL, NULL, 0);
-    }
+
+    // Channel mutexes are created unconditionally in rmt_create_devices
+    // (see there).
 
     devices[channel].pin = pin;
     devices[channel].rx.range = range;
@@ -584,10 +595,9 @@ driver_error_t *rmt_setup_tx(int pin, rmt_pulse_range_t range, rmt_idle_level id
     	goto fail;
     }
 
-    // Create mutex for channel, if not yet created
-    if (!mtx_inited(&devices[channel].mtx)) {
-        mtx_init(&devices[channel].mtx, NULL, NULL, 0);
-    }
+
+    // Channel mutexes are created unconditionally in rmt_create_devices
+    // (see there).
 
     devices[channel].pin = pin;
     devices[channel].tx.range = range;

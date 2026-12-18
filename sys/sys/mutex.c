@@ -47,64 +47,91 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/adds.h"
 
+#include <stdio.h>
+
 #include "mutex.h"
 #include "panic.h"
+
+/*
+ * This module is the project's task-context mutex (see the rule block in
+ * mutex.h). Everything here runs in task context; any call from an ISR
+ * context is invalid use and panics, instead of silently protecting
+ * nothing or half-working as the xSemaphoreTakeFromISR branch used to.
+ */
+
+/*
+ * A misuse (invalid opts, or a wrapper call from ISR context) used to
+ * protect nothing and report nothing, so every call site read as safe
+ * while it was not. Panic: misuse must fail loudly.
+ */
+static void mtx_misused(const char *what) {
+    if (xPortInIsrContext()) {
+        // ISR-safe panic: no stack formatting, the message carries the site.
+        panic((char *)what);
+    }
+
+    char buf[64];
+    snprintf(buf, sizeof(buf), "mutex misuse: %s", what);
+    panic(buf);  /* panic does not return */
+}
 
 int mtx_inited(struct mtx *mutex) {
     return (mutex->lock != 0);
 }
 
 void mtx_init(struct mtx *mutex, const char *name, const char *type, int opts) {
+    (void)name;
+    (void)type;
+
     mutex->opts = opts;
 
     if (mutex->opts == MTX_DEF) {
         mutex->lock = xSemaphoreCreateBinary();
-    } else if (opts == MTX_RECURSE) {
+    } else if (mutex->opts == MTX_RECURSE) {
         mutex->lock = xSemaphoreCreateRecursiveMutex();
     } else {
+        /* (Lua-RTOS) a mutex created with an unknown opts value protected
+         * nothing while every caller read it as working. */
+        mtx_misused("mtx_init: invalid opts");
         return;
     }
 
-    if (mutex->lock) {
-        if (xPortInIsrContext()) {
-            BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-            xSemaphoreGiveFromISR( mutex->lock, &xHigherPriorityTaskWoken);
-            portEND_SWITCHING_ISR( xHigherPriorityTaskWoken );
-        } else {
-            if (mutex->opts == MTX_DEF) {
-                xSemaphoreGive( mutex->lock );
-            }
-        }
-    }    
+    if (!mutex->lock) {
+        return;  /* out of memory; keep lock == 0 == not inited */
+    }
+
+    if (mutex->opts == MTX_DEF) {
+        xSemaphoreGive(mutex->lock);
+    }
 }
 
 void mtx_lock(struct mtx *mutex) {
     if (xPortInIsrContext()) {
-        BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-        xSemaphoreTakeFromISR( mutex->lock, &xHigherPriorityTaskWoken );
-        portEND_SWITCHING_ISR( xHigherPriorityTaskWoken );
+        mtx_misused("mtx_lock");
+    }
+
+    if (mutex->opts == MTX_DEF) {
+        xSemaphoreTake(mutex->lock, portMAX_DELAY);
     } else {
-        if (mutex->opts == MTX_DEF) {
-            xSemaphoreTake( mutex->lock, portMAX_DELAY );
-        } else if (mutex->opts == MTX_RECURSE) {
-            xSemaphoreTakeRecursive( mutex->lock, portMAX_DELAY );
-        }
+        xSemaphoreTakeRecursive(mutex->lock, portMAX_DELAY);
     }
 }
 
 int mtx_trylock(struct mtx *mutex) {
+    if (xPortInIsrContext()) {
+        mtx_misused("mtx_trylock");
+    }
+
     if (mutex->opts == MTX_DEF) {
-        if (xSemaphoreTake( mutex->lock, 0 ) == pdTRUE) {
+        if (xSemaphoreTake(mutex->lock, 0) == pdTRUE) {
             return 1;
-        } else {
-            return 0;
         }
-    } else if (mutex->opts == MTX_RECURSE) {
-        if (xSemaphoreTakeRecursive( mutex->lock, 0 ) == pdTRUE) {
-            return 1;
-        } else {
-            return 0;
-        }
+
+        return 0;
+    }
+
+    if (xSemaphoreTakeRecursive(mutex->lock, 0) == pdTRUE) {
+        return 1;
     }
 
     return 0;
@@ -112,34 +139,25 @@ int mtx_trylock(struct mtx *mutex) {
 
 void mtx_unlock(struct mtx *mutex) {
     if (xPortInIsrContext()) {
-        BaseType_t xHigherPriorityTaskWoken = pdFALSE;  
-        xSemaphoreGiveFromISR( mutex->lock, &xHigherPriorityTaskWoken );
-        portEND_SWITCHING_ISR( xHigherPriorityTaskWoken );
+        mtx_misused("mtx_unlock");
+    }
+
+    if (mutex->opts == MTX_DEF) {
+        xSemaphoreGive(mutex->lock);
     } else {
-        if (mutex->opts == MTX_DEF) {
-            xSemaphoreGive( mutex->lock );
-        } else if (mutex->opts == MTX_RECURSE) {
-            xSemaphoreGiveRecursive( mutex->lock );
-        }
+        xSemaphoreGiveRecursive(mutex->lock);
     }
 }
 
 void mtx_destroy(struct mtx *mutex) {
-    if (!mutex->lock) return;
-
-    if (mutex->opts == MTX_DEF) {
-        if (xPortInIsrContext()) {
-            BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-            xSemaphoreGiveFromISR( mutex->lock, &xHigherPriorityTaskWoken );
-            portEND_SWITCHING_ISR( xHigherPriorityTaskWoken );
-        } else {
-            xSemaphoreGive( mutex->lock );
-        }
-
-        vSemaphoreDelete( mutex->lock );
-    } else if (mutex->opts == MTX_RECURSE) {
-        vSemaphoreDelete( mutex->lock );
+    if (xPortInIsrContext()) {
+        mtx_misused("mtx_destroy");
     }
 
+    if (!mutex->lock) {
+        return;
+    }
+
+    vSemaphoreDelete(mutex->lock);
     mutex->lock = 0;
 }
