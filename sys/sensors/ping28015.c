@@ -110,7 +110,7 @@ driver_error_t *ping28015_setup(sensor_instance_t *unit) {
     // implementation.
     int rmt_device;
 
-    error = rmt_setup_tx(unit->setup[0].gpio.gpio, RMTPulseRangeUSEC, RMTIdleL, NULL, &rmt_device);
+    error = rmt_setup_tx(unit->setup[0].gpio.gpio, RMTPulseRangeUSEC, RMTIdleL, &rmt_device);
     if (!error) {
         error = rmt_setup_rx(unit->setup[0].gpio.gpio, RMTPulseRangeUSEC, 0, 26000, &rmt_device);
         if (!error) {

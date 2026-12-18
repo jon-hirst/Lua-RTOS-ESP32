@@ -58,6 +58,7 @@
 #include <string.h>
 
 #include "mutex.h"
+#include "isr_work.h"
 
 #include "cpu.h"
 #include "timer.h"
@@ -76,8 +77,10 @@ DRIVER_REGISTER_END(TIMER,timer,0,tmr_init,NULL);
 
 typedef struct {
 	tmr_t timer[CPU_LAST_TIMER + 1]; ///< Timer array with needed information about timers
-	QueueHandle_t queue;			     ///< Alarm queue for deferred callbacks
-	TaskHandle_t task;			     ///< Task handle for deferred callbacks
+	isr_work_t alarms;               ///< deferred-alarm dispatch (isr_work.h):
+	                                 ///< the queue owns each {unit} value item,
+	                                 ///< the alarm task lives for the driver's
+	                                 ///< lifetime, teardown flushes
 } tmr_driver_t;
 
 // Driver info
@@ -91,16 +94,16 @@ static SemaphoreHandle_t mtx;
  */
 
 static bool timer_cb(gptimer_handle_t timer, const gptimer_alarm_event_data_t *edata, void *user_data) {
-	BaseType_t high_priority_task_awoken = pdFALSE;
     tmr_t *cb_timer = (tmr_t *)user_data;
 
 	if (cb_timer->deferred) {
-		// Queue alarm
+		// Queue alarm (the isr_work instance owns the copied item; a full
+		// queue drops the alarm, the same policy the fixed queue had)
 		tmr_alarm_t alarm;
 
 		alarm.unit = cb_timer->unit;
 
-		xQueueSendFromISR(tmr->queue, &alarm, &high_priority_task_awoken);
+		isr_work_post(&tmr->alarms, &alarm);
 	} else {
 		// Execute callback
 		if (cb_timer->callback) {
@@ -108,8 +111,7 @@ static bool timer_cb(gptimer_handle_t timer, const gptimer_alarm_event_data_t *e
 		}
 	}
 
-    // return whether we need to yield at the end of ISR
-    return (high_priority_task_awoken == pdTRUE);
+	return pdFALSE;
 }
 
 static void inline tmr_lock() {
@@ -134,16 +136,12 @@ static int have_timers() {
 	return 0;
 }
 
-static void alarm_task(void *arg) {
-	tmr_alarm_t alarm;
+static void alarm_run(void *p) {
+	tmr_alarm_t *alarm = (tmr_alarm_t *)p;
 
-    for(;;) {
-        xQueueReceive(tmr->queue, &alarm, portMAX_DELAY);
-
-        if (tmr->timer[alarm.unit].callback) {
-        	tmr->timer[alarm.unit].callback((void *)((int)alarm.unit));
-        }
-    }
+	if (tmr->timer[alarm->unit].callback) {
+		tmr->timer[alarm->unit].callback((void *)((int)alarm->unit));
+	}
 }
 
 /*
@@ -167,30 +165,17 @@ int tmr_ll_setup(uint8_t unit, uint32_t micros, void(*callback)(void *), uint8_t
 		return 0;
 	}
 
-	// For deferred callbacks a queue and a task is needed.
-	// In this case in the ISR a message is queued to the queue and callback is
-	// executed from a task.
+	// For deferred callbacks a dispatch instance is needed (isr_work.h):
+	// in the ISR a copied alarm item is posted and the callback runs from
+	// the dispatcher task.
 	if (deferred) {
-		// Create queue if not created
-		if (!tmr->queue) {
-			tmr->queue = xQueueCreate(10, sizeof(tmr_alarm_t));
-			if (!tmr->queue) {
-				tmr_unlock();
-				return -1;
-			}
-		}
-
-		// Create task if not created
-		if (!tmr->task) {
-			BaseType_t xReturn;
-
-			xReturn = xTaskCreatePinnedToCore(alarm_task, "tmral", CONFIG_LUA_RTOS_LUA_THREAD_STACK_SIZE, NULL, CONFIG_LUA_RTOS_LUA_THREAD_PRIORITY, &tmr->task, xPortGetCoreID());
-			if (xReturn != pdPASS) {
-				vQueueDelete(tmr->queue);
-				tmr->queue = NULL;
-				tmr_unlock();
-				return -1;
-			}
+		if (isr_work_create(&tmr->alarms, "tmral", alarm_run,
+		                    sizeof(tmr_alarm_t), 10,
+		                    CONFIG_LUA_RTOS_LUA_THREAD_STACK_SIZE,
+		                    CONFIG_LUA_RTOS_LUA_THREAD_PRIORITY,
+		                    xPortGetCoreID()) < 0) {
+			tmr_unlock();
+			return -1;
 		}
 	}
 
@@ -265,16 +250,13 @@ void tmr_ll_unsetup(uint8_t unit) {
 	// Delete timer
 	gptimer_del_timer(tmr->timer[unit].hdnl);
 
-	// If we not have timers destroy queue and task if
-	// allocated
+	// If we do not have timers anymore, drain the deferred dispatch: no
+	// alarm callback can be left running on the freed driver struct (the
+	// old vTaskDelete + vQueueDelete could delete the dispatcher while its
+	// callback was still running). The parked dispatcher survives the
+	// struct free (see isr_work_destroy in isr_work.h).
 	if (!have_timers()) {
-		if (tmr->task) {
-			vTaskDelete(tmr->task);
-		}
-
-		if (tmr->queue) {
-			vQueueDelete(tmr->queue);
-		}
+		isr_work_destroy(&tmr->alarms);
 
 		free(tmr);
 		tmr = NULL;

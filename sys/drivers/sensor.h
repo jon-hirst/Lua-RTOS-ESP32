@@ -52,6 +52,7 @@
 
 #include <time.h>
 #include <sys/time.h>
+#include "freertos/FreeRTOS.h"  // portMUX_TYPE for the shared data spinlock
 
 #include <sys/mutex.h>
 #include <sys/driver.h>
@@ -266,6 +267,12 @@ typedef void (*sensor_callback_t)(int, struct sensor_instance *, sensor_value_t 
 typedef struct sensor_instance {
     int unit;
     struct mtx mtx;
+    // Shared spinlock for the {data, latch} field pair: the GPIO edge ISR
+    // and task-context updates (sensor_update_data under the mtx above —
+    // a mutex does not stop an ISR) both mutate these fields, so both
+    // sides take this spinlock (ISR side the _ISR variant, task side
+    // portENTER_CRITICAL).
+    portMUX_TYPE slck;
     sensor_value_t data[SENSOR_MAX_PROPERTIES];
     sensor_latch_t latch[SENSOR_MAX_PROPERTIES];
     sensor_value_t properties[SENSOR_MAX_PROPERTIES];

@@ -58,6 +58,7 @@
 #include <sys/list.h>
 #include <sys/driver.h>
 #include <sys/syslog.h>
+#include <sys/isr_work.h>
 
 #include <drivers/sensor.h>
 #include <drivers/adc.h>
@@ -90,8 +91,11 @@ DRIVER_REGISTER_BEGIN(SENSOR,sensor,0,NULL,NULL);
     DRIVER_REGISTER_ERROR(SENSOR, sensor, SensorDetached, "sensor detached", SENSOR_ERR_DETACHED);
 DRIVER_REGISTER_END(SENSOR,sensor,0,NULL,NULL);
 
-static QueueHandle_t queue = NULL;
-static TaskHandle_t task = NULL;
+// One isr_work instance (isr_work.h): the queue owns each item's copied
+// payload (data + latch); the item's instance/callback pointers must
+// outlive delivery, which sensor_unsetup guarantees with
+// flush-before-release.
+static isr_work_t sensor_work = {0};
 static uint8_t attached = 0;
 static uint8_t counter = 0;
 
@@ -99,16 +103,10 @@ static uint8_t counter = 0;
  * Helper functions
  */
 
-static void sensor_task(void *arg) {
-    sensor_deferred_data_t *data;
+static void sensor_work_run(void *p) {
+    sensor_deferred_data_t *data = (sensor_deferred_data_t *)p;
 
-    data = calloc(1,sizeof(sensor_deferred_data_t));
-    assert(data);
-
-    for(;;) {
-        xQueueReceive(queue, data, portMAX_DELAY);
-        data->callback(data->callback_id, data->instance, data->data, data->latch);
-    }
+    data->callback(data->callback_id, data->instance, data->data, data->latch);
 }
 
 static void debouncing(void *arg, uint8_t val) {
@@ -121,7 +119,11 @@ static void debouncing(void *arg, uint8_t val) {
     // Get property
     uint8_t property = SENSOR_FLAG_GET_PROPERTY(unit->sensor->interface[interface]);
 
-    // Latch & store sensor data
+    // Latch & store sensor data: same shared spinlock as the edge ISR
+    // (the run context here is a dispatcher task, not an ISR, so the plain
+    // portENTER_CRITICAL is the right variant)
+    portENTER_CRITICAL(&unit->slck);
+
     unit->latch[property].value.integerd.value = unit->data[property].integerd.value;
 
     if (val == 1) {
@@ -129,12 +131,15 @@ static void debouncing(void *arg, uint8_t val) {
     } else if (val == 0) {
         unit->data[property].integerd.value = SENSOR_FLAG_GET_ON_L(unit->sensor->interface[interface]);
     } else {
+        portEXIT_CRITICAL(&unit->slck);
         return;
     }
 
     sensor_queue_callbacks(unit, property, property);
 
     unit->latch[property].value.integerd.value = unit->data[property].integerd.value;
+
+    portEXIT_CRITICAL(&unit->slck);
 };
 
 static void isr(void* arg) {
@@ -150,17 +155,24 @@ static void isr(void* arg) {
     // Get pin value
     uint8_t val = gpio_ll_pin_get(unit->setup[interface].gpio.gpio);
 
-    // Store sensor data
+    // Store sensor data: the {data, latch} pair is shared with task-context
+    // updates, both sides take the shared spinlock (sensor.h field comment
+    // and the deferred-callback note in notes/design-flaws.md)
+    portENTER_CRITICAL_ISR(&unit->slck);
+
     unit->latch[property].value.integerd.value = unit->data[property].integerd.value;
     if (val == 1) {
         unit->data[property].integerd.value = SENSOR_FLAG_GET_ON_H(unit->sensor->interface[interface]);
     } else if (val == 0) {
         unit->data[property].integerd.value = SENSOR_FLAG_GET_ON_L(unit->sensor->interface[interface]);
     } else {
+        portEXIT_CRITICAL_ISR(&unit->slck);
         return;
     }
 
     sensor_queue_callbacks(unit, property, property);
+
+    portEXIT_CRITICAL_ISR(&unit->slck);
 }
 
 static driver_error_t *sensor_adc_setup(uint8_t interface, sensor_instance_t *unit) {
@@ -403,6 +415,9 @@ driver_error_t *sensor_setup(const sensor_t *sensor, sensor_setup_t *setup, sens
     // Create mutex
     mtx_init(&instance->mtx, NULL, NULL, 0);
 
+    // The shared {data, latch} spinlock (see the field comment in sensor.h)
+    instance->slck = (portMUX_TYPE){.owner = SPINLOCK_FREE, .count = 0};
+
     // Store reference to sensor into instance
     instance->sensor = sensor;
 
@@ -546,11 +561,8 @@ driver_error_t *sensor_unsetup(sensor_instance_t *unit) {
     driver_error_t *error = NULL;
     int i;
 
-    portDISABLE_INTERRUPTS();
-
     if (attached == 0) {
         // No sensors attached, nothing to do
-        portENABLE_INTERRUPTS();
         return NULL;
     }
 
@@ -558,7 +570,6 @@ driver_error_t *sensor_unsetup(sensor_instance_t *unit) {
     if (unit->sensor->unsetup) {
         error = unit->sensor->unsetup(unit);
         if (error) {
-            portENABLE_INTERRUPTS();
             return error;
         }
     }
@@ -574,17 +585,13 @@ driver_error_t *sensor_unsetup(sensor_instance_t *unit) {
         }
     }
 
-    if (attached == 1) {
-        if (task) {
-            vTaskDelete(task);
-            task = NULL;
-        }
-
-        if (queue) {
-            vQueueDelete(queue);
-            queue = NULL;
-        }
-    }
+    // The ISRs are detached, so no new deferred items can reference this
+    // instance (the rule in isr_work.h is flush-before-free): drop the
+    // queued items and wait for any in-flight callback, for EVERY sensor
+    // (the old code only tore the machinery down for the last one and
+    // freed unit with items still queued in between; vTaskDelete could
+    // kill the dispatcher mid-callback). The dispatcher lives on, idle.
+    isr_work_flush(&sensor_work);
 
     // Detach interface
     for(i=0;i<SENSOR_MAX_INTERFACES;i++) {
@@ -610,8 +617,6 @@ driver_error_t *sensor_unsetup(sensor_instance_t *unit) {
 #if (CONFIG_LUA_RTOS_POWER_BUS_PIN >= 0)
     pwbus_off();
 #endif
-
-    portENABLE_INTERRUPTS();
 
     return NULL;
 }
@@ -783,26 +788,15 @@ driver_error_t *sensor_register_callback(sensor_instance_t *unit, sensor_callbac
         return driver_error(SENSOR_DRIVER, SENSOR_ERR_NO_MORE_CALLBACKS, NULL);
     }
 
-    // Create queue if needed
-    if (!queue) {
-        queue = xQueueCreate(10, sizeof(sensor_deferred_data_t));
-        if (!queue) {
-            portENABLE_INTERRUPTS();
-            return driver_error(SENSOR_DRIVER, SENSOR_ERR_NOT_ENOUGH_MEMORY, NULL);
-        }
-    }
-
-    // Create task if needed
-    if (!task) {
-        BaseType_t xReturn;
-
-        xReturn = xTaskCreatePinnedToCore(sensor_task, "sensor", CONFIG_LUA_RTOS_LUA_THREAD_STACK_SIZE, NULL, CONFIG_LUA_RTOS_LUA_THREAD_PRIORITY, &task, xPortGetCoreID());
-        if (xReturn != pdPASS) {
-            vQueueDelete(queue);
-            queue = NULL;
-            portENABLE_INTERRUPTS();
-            return driver_error(SENSOR_DRIVER, SENSOR_ERR_NOT_ENOUGH_MEMORY, NULL);
-        }
+    // One isr_work dispatch instance (isr_work.h): the ISR posts copied
+    // payload items and callbacks run from the dispatcher task.
+    if (isr_work_create(&sensor_work, "sensor", sensor_work_run,
+                        sizeof(sensor_deferred_data_t), 10,
+                        CONFIG_LUA_RTOS_LUA_THREAD_STACK_SIZE,
+                        CONFIG_LUA_RTOS_LUA_THREAD_PRIORITY,
+                        xPortGetCoreID()) < 0) {
+        portENABLE_INTERRUPTS();
+        return driver_error(SENSOR_DRIVER, SENSOR_ERR_NOT_ENOUGH_MEMORY, NULL);
     }
 
     portENABLE_INTERRUPTS();
@@ -811,10 +805,8 @@ driver_error_t *sensor_register_callback(sensor_instance_t *unit, sensor_callbac
 }
 
 void sensor_queue_callbacks(sensor_instance_t *unit, uint8_t from, uint8_t to) {
-    BaseType_t high_priority_task_awoken = 0;
     sensor_deferred_data_t deferred;
     sensor_deferred_data_t *data = &deferred;
-    BaseType_t yield = 0;
 
     int i, j;
 
@@ -829,16 +821,9 @@ void sensor_queue_callbacks(sensor_instance_t *unit, uint8_t from, uint8_t to) {
 
             for(j=0; j < SENSOR_MAX_PROPERTIES;j++) {
                 if (data->latch[j].timeout || data->latch[j].repeat || (data->data[j].raw.value != data->latch[j].value.raw.value))  {
-                    if (xPortInIsrContext()) {
-                        xQueueSendFromISR(queue, data, &high_priority_task_awoken);
-                        yield |= high_priority_task_awoken;
-                    } else {
-                        xQueueSend(queue, data, 0);
-                    }
-
-                    if (yield == pdTRUE) {
-                        portYIELD_FROM_ISR();
-                    }
+                    // isr_work_post is ISR-safe either way (isr_work.h); a
+                    // full queue drops the callback, as the fixed queue did
+                    isr_work_post(&sensor_work, data);
 
                     return;
                 }
@@ -846,9 +831,6 @@ void sensor_queue_callbacks(sensor_instance_t *unit, uint8_t from, uint8_t to) {
         }
     }
 
-    if (yield == pdTRUE) {
-        portYIELD_FROM_ISR();
-    }
 }
 
 void sensor_init_data(sensor_instance_t *unit) {
@@ -873,6 +855,11 @@ void sensor_update_data(sensor_instance_t *unit, uint8_t from, uint8_t to, senso
     int i;
 
     mtx_lock(&unit->mtx);
+
+    // The {data, latch} pair is shared with the edge ISR: the instance
+    // mutex does not stop an ISR, so this side takes the shared spinlock
+    // too (see the sensor.h field comment)
+    portENTER_CRITICAL(&unit->slck);
 
     if (delay || rate) {
         // Get current time
@@ -919,6 +906,8 @@ void sensor_update_data(sensor_instance_t *unit, uint8_t from, uint8_t to, senso
     if (unit->latch[to].timeout || unit->latch[to].repeat) {
         unit->latch[to].t = now;
     }
+
+    portEXIT_CRITICAL(&unit->slck);
 
     mtx_unlock(&unit->mtx);
 }

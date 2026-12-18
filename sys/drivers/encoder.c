@@ -84,6 +84,7 @@
 
 #include <sys/status.h>
 #include <sys/driver.h>
+#include <sys/isr_work.h>
 
 #include <drivers/cpu.h>
 #include <drivers/encoder.h>
@@ -158,24 +159,22 @@ const uint8_t ttable[7][4] = {
 };
 #endif
 
-static QueueHandle_t queue = NULL;
-static TaskHandle_t task = NULL;
+// One isr_work instance (isr_work.h): the queue owns each deferred item's
+// value copy; the item's h pointer must outlive delivery, which encoder_
+// unsetup guarantees with flush-before-release of the last encoder.
+static isr_work_t encoder_work = {0};
 static uint8_t attached = 0;
 
 /*
  * Helper functions
  */
 
-static void encoder_task(void *arg) {
-	encoder_deferred_data_t data;
+static void encoder_work_run(void *p) {
+	encoder_deferred_data_t *data = (encoder_deferred_data_t *)p;
 
-    for(;;) {
-        xQueueReceive(queue, &data, portMAX_DELAY);
-
-        if (data.h->callback) {
-        	data.h->callback(data.h->callback_id, data.dir, data.counter, data.button);
-        }
-    }
+	if (data->h->callback) {
+		data->h->callback(data->h->callback_id, data->dir, data->counter, data->button);
+	}
 }
 
 static void encoder_isr(void* arg) {
@@ -227,7 +226,7 @@ static void encoder_isr(void* arg) {
 			data.button = encoder->sw_latch;
 			data.dir = dir;
 
-			xQueueSendFromISR(queue, &data, NULL);
+			isr_work_post(&encoder_work, &data);
 		} else {
 			encoder->callback(encoder->callback_id, dir, encoder->counter, encoder->sw_latch);
 		}
@@ -327,10 +326,7 @@ fail:
 }
 
 driver_error_t *encoder_unsetup(encoder_h_t *h) {
-	portDISABLE_INTERRUPTS();
-
 	if (attached == 0) {
-		portENABLE_INTERRUPTS();
 		return NULL;
 	}
 
@@ -352,23 +348,16 @@ driver_error_t *encoder_unsetup(encoder_h_t *h) {
 #endif
 	}
 
-	if (attached == 1) {
-		if (task) {
-			vTaskDelete(task);
-			task = NULL;
-		}
-
-		if (queue) {
-			vQueueDelete(queue);
-			queue = NULL;
-		}
-	}
-
 	attached--;
 
-	free(h);
+	// The ISRs are detached, so no new deferred items can reference this
+	// encoder handle. The rule (isr_work.h) is flush-before-free: drop the
+	// queued items and wait for any in-flight callback, for EVERY encoder
+	// (the old code only tore the machinery down for the last one and
+	// freed h with items still queued in between).
+	isr_work_flush(&encoder_work);
 
-	portENABLE_INTERRUPTS();
+	free(h);
 
 	return NULL;
 }
@@ -398,24 +387,13 @@ driver_error_t *encoder_register_callback(encoder_h_t *h, encoder_callback_t cal
 	h->deferred = deferred;
 
 	if (deferred) {
-		if (!queue) {
-			queue = xQueueCreate(10, sizeof(encoder_deferred_data_t));
-			if (!queue) {
-				portENABLE_INTERRUPTS();
-				return driver_error(ENCODER_DRIVER, ENCODER_ERR_NOT_ENOUGH_MEMORY, NULL);
-			}
-		}
-
-		if (!task) {
-			BaseType_t xReturn;
-
-			xReturn = xTaskCreatePinnedToCore(encoder_task, "encoder", CONFIG_LUA_RTOS_LUA_THREAD_STACK_SIZE, NULL, CONFIG_LUA_RTOS_LUA_THREAD_PRIORITY, &task, xPortGetCoreID());
-			if (xReturn != pdPASS) {
-				vQueueDelete(queue);
-				queue = NULL;
-				portENABLE_INTERRUPTS();
-				return driver_error(ENCODER_DRIVER, ENCODER_ERR_NOT_ENOUGH_MEMORY, NULL);
-			}
+		if (isr_work_create(&encoder_work, "encoder", encoder_work_run,
+		                    sizeof(encoder_deferred_data_t), 10,
+		                    CONFIG_LUA_RTOS_LUA_THREAD_STACK_SIZE,
+		                    CONFIG_LUA_RTOS_LUA_THREAD_PRIORITY,
+		                    xPortGetCoreID()) < 0) {
+			portENABLE_INTERRUPTS();
+			return driver_error(ENCODER_DRIVER, ENCODER_ERR_NOT_ENOUGH_MEMORY, NULL);
 		}
 	}
 

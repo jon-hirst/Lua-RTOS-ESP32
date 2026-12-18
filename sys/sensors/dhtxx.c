@@ -127,7 +127,7 @@ driver_error_t *dhtxx_setup(sensor_instance_t *unit) {
     driver_unlock(SENSOR_DRIVER, unit->unit, GPIO_DRIVER, pin);
 #endif
 
-    error = rmt_setup_tx(pin, RMTPulseRangeUSEC, RMTIdleZ, NULL, &rmt_device);
+    error = rmt_setup_tx(pin, RMTPulseRangeUSEC, RMTIdleZ, &rmt_device);
     if (!error) {
         error = rmt_setup_rx(pin, RMTPulseRangeUSEC, 10, 100, &rmt_device);
         if (!error) {

@@ -96,6 +96,7 @@
 #include <sys/syslog.h>
 #include <sys/delay.h>
 #include <sys/_signal.h>
+#include <sys/isr_work.h>
 
 #include <pthread.h>
 #include <drivers/uart.h>
@@ -148,9 +149,12 @@ struct uart uart[NUART] = {
 };
 
 /*
- * This is for process deferred process for CONSOLE interrupt handler
+ * This is for process deferred process for CONSOLE interrupt handler.
+ * One isr_work instance (the shared ISR->task dispatch primitive, see
+ * isr_work.h): the queue owns the {type,data} value item, post is ISR-safe,
+ * the dispatcher task lives for the driver's lifetime.
  */
-static QueueHandle_t deferred_q = NULL;
+static isr_work_t uart_deferred = {0};
 
 volatile uint8_t console_raw = 0;
 
@@ -159,23 +163,20 @@ typedef struct {
 	uint8_t data;
 } uart_deferred_data;
 
-static void uart_deferred_intr_handler(void *args) {
-	uart_deferred_data data;
+static void uart_deferred_run(void *p) {
+	uart_deferred_data *data = (uart_deferred_data *)p;
 
-	for (;;) {
-		xQueueReceive(deferred_q, &data, portMAX_DELAY);
-		if (data.type == 0) {
-			_signal_queue(lua_thread, data.data);
-		} else {
-			if (data.data == 1) {
-				uart_ll_lock(CONSOLE_UART);
-				uart_writes(CONSOLE_UART, "Lua RTOS-booting-ESP32\r\n");
-				uart_ll_unlock(CONSOLE_UART);
-			} else if (data.data == 2) {
-				uart_ll_lock(CONSOLE_UART);
-				uart_writes(CONSOLE_UART, "Lua RTOS-running-ESP32\r\n");
-				uart_ll_unlock(CONSOLE_UART);
-			}
+	if (data->type == 0) {
+		_signal_queue(lua_thread, data->data);
+	} else {
+		if (data->data == 1) {
+			uart_ll_lock(CONSOLE_UART);
+			uart_writes(CONSOLE_UART, "Lua RTOS-booting-ESP32\r\n");
+			uart_ll_unlock(CONSOLE_UART);
+		} else if (data->data == 2) {
+			uart_ll_lock(CONSOLE_UART);
+			uart_writes(CONSOLE_UART, "Lua RTOS-running-ESP32\r\n");
+			uart_ll_unlock(CONSOLE_UART);
 		}
 	}
 }
@@ -352,14 +353,14 @@ void uart_rx_intr_handler(void *args) {
 						data.type = 0;
 						data.data = signal;
 
-						xQueueSendFromISR(deferred_q, &data, &xHigherPriorityTaskWoken);
+						isr_work_post(&uart_deferred, &data);
 					}
 
 					if (status) {
 						data.type = 1;
 						data.data = status;
 
-						xQueueSendFromISR(deferred_q, &data, &xHigherPriorityTaskWoken);
+						isr_work_post(&uart_deferred, &data);
 					}
 				}
 			}
@@ -376,14 +377,14 @@ void uart_rx_intr_handler(void *args) {
 						data.type = 0;
 						data.data = signal;
 
-						xQueueSendFromISR(deferred_q, &data, &xHigherPriorityTaskWoken);
+						isr_work_post(&uart_deferred, &data);
 					}
 
 					if (status) {
 						data.type = 1;
 						data.data = status;
 
-						xQueueSendFromISR(deferred_q, &data, &xHigherPriorityTaskWoken);
+						isr_work_post(&uart_deferred, &data);
 					}
 				}
 			}
@@ -545,14 +546,13 @@ driver_error_t *uart_init(int8_t unit, uint32_t brg, uint8_t databits, uint8_t p
         pthread_mutex_init(&uart[unit].mtx, &attr);
     }
 
-	// For the console, create the queue signal, and start a task for process signals
-    // received from the console
+	// For the console, create the deferred dispatch (one isr_work instance:
+	// see isr_work.h), the ISR posts {type,data} value items to it
 	#if CONFIG_LUA_RTOS_USE_CONSOLE
 		if (unit == CONSOLE_UART) {
-			if (!deferred_q) {
-				deferred_q = xQueueCreate(1, sizeof(uart_deferred_data));
-				xTaskCreatePinnedToCore(uart_deferred_intr_handler, "uart", configMINIMAL_STACK_SIZE, NULL, 21, NULL, 0);
-			}
+			isr_work_create(&uart_deferred, "uart", uart_deferred_run,
+			                sizeof(uart_deferred_data), 1, configMINIMAL_STACK_SIZE,
+			                21, 0);
 		}
 	#endif
 

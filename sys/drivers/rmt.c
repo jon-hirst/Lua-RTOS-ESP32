@@ -114,6 +114,14 @@ static void rmt_init() {
     gpio_hal.dev = GPIO_HAL_GET_HW(GPIO_PORT_0);
 }
 
+/*
+ * (Lua-RTOS) RMT callback policy, one file one rule: the ONLY
+ * TX-done callback is this hardware-only rx-arming hook (switch_rx), which
+ * touches nothing but its own channel and receives arguments owned by the
+ * rmt_tx_rx frame that waits for the done event (the pointer is cleared
+ * before that frame returns). No user callback ever runs in ISR context;
+ * RX-done delivery goes through the channel queue (rx_done).
+ */
 static bool tx_end(rmt_channel_handle_t channel, const rmt_tx_done_event_data_t *edata, void *args) {
 	// Get channel
 	uint8_t chan_id = channel->channel_id;
@@ -486,7 +494,7 @@ fail_queue:
     return error;
 }
 
-driver_error_t *rmt_setup_tx(int pin, rmt_pulse_range_t range, rmt_idle_level idle_level, rmt_callback_t callback, int *deviceid) {
+driver_error_t *rmt_setup_tx(int pin, rmt_pulse_range_t range, rmt_idle_level idle_level, int *deviceid) {
     // Sanity checks
     if (!(GPIO_ALL_IN & (GPIO_BIT_MASK << pin))) {
         return driver_error(RMT_DRIVER, RMT_ERR_INVALID_PIN, NULL);

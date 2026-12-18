@@ -68,6 +68,11 @@ static portMUX_TYPE debouncing_mux = portMUX_INITIALIZER_UNLOCKED;
 void gpio_isr(void *args) {
     uint8_t pin = ((uint32_t)args);
 
+    // The mask fields are shared with the debouncing task (which reads and
+    // clears them under the same spinlock): the 64-bit reads and writes are
+    // non-atomic, so every access pair is guarded.
+    portENTER_CRITICAL_ISR(&debouncing_mux);
+
 #if EXTERNAL_GPIO
     if ((debouncing->mask == 0) && (debouncing->mask_ext == 0)) {
 #else
@@ -89,14 +94,20 @@ void gpio_isr(void *args) {
 
     // Start timer
 	tmr_ll_start(GPIO_DEBOUNCING_TIMER);
+
+    portEXIT_CRITICAL_ISR(&debouncing_mux);
 }
 
 void debouncing_isr(void *args) {
+    // This runs as a timer-driver task (not an ISR), so the task variant
+    // of the spinlock is the right one here.
+    portENTER_CRITICAL(&debouncing_mux);
 #if !EXTERNAL_GPIO
     if (debouncing->mask == 0) {
         // Stop timer
     	tmr_ll_stop(GPIO_DEBOUNCING_TIMER);
 
+        portEXIT_CRITICAL(&debouncing_mux);
         return;
     }
 #else
@@ -104,16 +115,20 @@ void debouncing_isr(void *args) {
         // Stop timer
     	tmr_ll_stop(GPIO_DEBOUNCING_TIMER);
 
+        portEXIT_CRITICAL(&debouncing_mux);
         return;
     }
 #endif
 
-    // Get all GPIO values
+    // Get all GPIO values (reading the mask/mask_ext under the spinlock:
+    // 64-bit reads are non-atomic against the edge ISR's writes)
     uint64_t current = (((uint64_t)GPIO.in1.data << 32) | GPIO.in) & debouncing->mask;
 
 #if EXTERNAL_GPIO
     uint64_t current_ext = gpio_ext_pin_get_all(&current_ext) & debouncing->mask_ext;
 #endif
+
+    portEXIT_CRITICAL(&debouncing_mux);
 
     // Test for changes
     uint64_t mask = 1;
@@ -121,36 +136,44 @@ void debouncing_isr(void *args) {
 
     // Internal
     for(i = CPU_FIRST_GPIO;i < 40;i++) {
-        if (mask & debouncing->mask) {
-            if ((debouncing->latch & mask) != (current & mask)) {
-                // GPIO has changed
+        // State read + mutation for one channel under the shared spinlock
+        // (the edge ISR writes the same fields); the callback runs outside
+        // the critical section
+        portENTER_CRITICAL(&debouncing_mux);
+        {
+            gpio_debouncing_callback_t cb = NULL;
+            void *cb_arg = NULL;
+            uint8_t fire = 0;
+            uint8_t changed = ((debouncing->latch & mask) != (current & mask));
+
+            if ((mask & debouncing->mask) && changed) {
                 if (!((debouncing->time[i] <= debouncing->threshold[i]))) {
-                    gpio_debouncing_callback_t cb;
-                    void *cb_arg;
-                    portENTER_CRITICAL_ISR(&debouncing_mux);
+                    // GPIO has changed and is stable: latch, schedule the
+                    // callback, clear the channel
                     cb = debouncing->callback[i];
                     cb_arg = debouncing->arg[i];
-                    portEXIT_CRITICAL_ISR(&debouncing_mux);
-                    if (cb) {
-                        cb(cb_arg, (current & mask) != 0);
-                    }
 
-                    // Set new value
                     if (current & mask) {
                         debouncing->latch |= mask;
                     } else {
                         debouncing->latch &= ~mask;
                     }
 
-                    // Set GPIO time to 0
                     debouncing->time[i] = 0;
 
-                    // Clear mask
                     debouncing->mask &= ~mask;
+
+                    fire = 1;
                 } else {
                     // Increment time for GPIO
                     debouncing->time[i]++;
                 }
+            }
+
+            portEXIT_CRITICAL(&debouncing_mux);
+
+            if (fire && cb) {
+                cb(cb_arg, (current & mask) != 0);
             }
         }
 
@@ -161,36 +184,39 @@ void debouncing_isr(void *args) {
     #if EXTERNAL_GPIO
     mask = 1;
     for(i= 40;i <= CPU_LAST_GPIO;i++) {
-        if (mask & debouncing->mask_ext) {
-            if ((debouncing->latch_ext & mask) != (current_ext & mask)) {
-                // GPIO has changed
+        // Same single-channel critical section as the internal loop
+        portENTER_CRITICAL(&debouncing_mux);
+        {
+            gpio_debouncing_callback_t cb = NULL;
+            void *cb_arg = NULL;
+            uint8_t fire = 0;
+            uint8_t changed = ((debouncing->latch_ext & mask) != (current_ext & mask));
+
+            if ((mask & debouncing->mask_ext) && changed) {
                 if (!((debouncing->time[i] <= debouncing->threshold[i]))) {
-                    gpio_debouncing_callback_t cb;
-                    void *cb_arg;
-                    portENTER_CRITICAL_ISR(&debouncing_mux);
                     cb = debouncing->callback[i];
                     cb_arg = debouncing->arg[i];
-                    portEXIT_CRITICAL_ISR(&debouncing_mux);
-                    if (cb) {
-                        cb(cb_arg, (current_ext & mask) != 0);
-                    }
 
-                    // Set new value
                     if (current_ext & mask) {
                         debouncing->latch_ext |= mask;
                     } else {
                         debouncing->latch_ext &= ~mask;
                     }
 
-                    // Set GPIO time to 0
                     debouncing->time[i] = 0;
 
-                    // Clear mask
                     debouncing->mask_ext &= ~mask;
+
+                    fire = 1;
                 } else {
-                    // Increment time for GPIO
                     debouncing->time[i]++;
                 }
+            }
+
+            portEXIT_CRITICAL(&debouncing_mux);
+
+            if (fire && cb) {
+                cb(cb_arg, (current_ext & mask) != 0);
             }
         }
 

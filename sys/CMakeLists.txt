@@ -95,6 +95,7 @@ set(srcs
 	"sys/delay.c"
 	"sys/driver.c"
 	"sys/history.c"
+	"sys/isr_work.c"
 	"sys/list.c"
 	"sys/memory.c"
 	"sys/mount.c"

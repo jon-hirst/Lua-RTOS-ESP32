@@ -488,6 +488,46 @@ differently. Specific structural hazards:
 - `gpio_get_pulse_time` busy-polls with interrupts disabled up to 10 s
   (`gpio.c:1159-1192`).
 
+**Fixed (F13, PLAN.md):** the rule, stated in `sys/sys/isr_work.h`: every
+ISR→task hand-off goes through one shared primitive (`isr_work`), whose queue
+owns each fixed-size item (value-copied); a pointer payload must outlive
+delivery (producer hold, or the teardown's flush-before-free contract); the
+dispatcher task is created lazily and lives for the driver's lifetime (the
+Flaw 10 dispatcher policy), so no callback is ever left running on freed
+memory — a teardown flushes (exact pending counter, bounded wait) before
+freeing anything an item points to.
+
+- uart ({type,data} signals), timer (alarm units), encoder (handle + counts)
+  and sensor (payload copy + instance) all use the primitive now; the
+  timer/encoder/sensor teardowns' `vTaskDelete` + `vQueueDelete` (which could
+  delete the dispatcher mid-callback, then free the struct) are replaced by
+  flush-before-free for every unsetup.
+- The sensor edge ISR (and the debouncing() task twin) and
+  `sensor_update_data` share a per-instance spinlock (`sensor_instance_t.
+  slck`) around every `{data, latch}` access — a mutex does not stop an ISR,
+  so the task side takes the spinlock too.
+- `gpio_debouncing`: the edge ISR's 64-bit `mask`/`mask_ext` writes are
+  guarded by the (already existing) spinlock; the debouncing task uses the
+  task-variant critical section per channel (callback read + mutation
+  inside, callback call outside), and its old in-task
+  `portENTER_CRITICAL_ISR` misuse is gone.
+- `rmt`: one-file policy — the only TX-done callback is the internal
+  hardware-only rx-arming hook (`switch_rx`), whose args are stack-owned by
+  the `rmt_tx_rx` frame that waits for the done event and cleared before
+  return; user callbacks never run in ISR; the dead `rmt_callback_t
+  callback` parameter of `rmt_setup_tx` (every caller passed NULL) is
+  removed.
+- `gpio_get_pulse_time`: interrupts go off only around the measured pulse
+  (edge-to-edge); the wait-for-pulse loops keep interrupts on, so a missing
+  echo can no longer freeze the machine for up to the 10 s default.
+
+Audit corrections: `encoder_setup`/`sensor_gpio_setup` already configure pins
+and build failure ladders before attaching any ISR (prior passes fixed that
+bullet); `rmt_tx_rx`'s stack-local `switch_args` is only dereferenced inside
+the frame that waits for the done event, so it dangles nowhere — the real
+remaining defects were the divergent teardowns, the unlocked shared fields
+and the dead callback parameter.
+
 ## 14. Server lifecycle races and unowned handles
 
 - CoAP observe handles are malloc'd with no owner and never freed

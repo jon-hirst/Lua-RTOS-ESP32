@@ -4619,10 +4619,129 @@ setup/unsetup/setup cycle on the same channel re-enters with its channel
 mutex present (no conditional create/destroy left).
 
 
-TODO: Design flaw F13 — one deferred-callback primitive with owned argument lifetimes
+DONE: Design flaw F13 — one deferred-callback primitive with owned argument lifetimes
 Six hand-rolled ISR→task queue+task machineries (uart, sensor, timer, encoder,
 gpio_debouncing, rmt); rmt runs TX-done callbacks in ISR with stack-local
 callback_args; encoder/sensor attach ISRs before finishing validation (Flaw 13).
+
+The rule, stated once in sys/sys/isr_work.h: every ISR→task hand-off goes
+through one shared dispatch primitive (isr_work) whose queue owns each
+fixed-size value-copied item; a pointer payload must outlive delivery
+(producer hold, or the teardown's flush-before-free contract); the dispatcher
+task is created lazily and lives for the driver's lifetime, so no callback is
+ever left running on freed memory, and teardown flushes before freeing
+anything an item points to.
+
+Checked against the current code first (see the note below the header): the
+audit's attach-before-validation bullets were already fixed by prior passes
+and rmt's stack-local args dangle nowhere, so the carried-out fixes were the
+live ones. Across six steps: the isr_work primitive (step 1); uart and timer
+alarm machinery migrated, removing timer's use-after-free teardown (step 2);
+encoder and sensor migrated with flush-before-free for EVERY instance,
+fixing the free-with-queued-items hazard (step 3); the shared sensor {data,
+latch} spinlock across edge ISR, debouncing twin and sensor_update_data, and
+gpio_debouncing's guarded 64-bit mask access with task-variant critical
+sections (step 4); the rmt one-file callback policy (hardware-only TX-done
+arming, user callbacks never in ISR), the dead rmt_setup_tx callback
+parameter removed, and gpio_get_pulse_time's IRQ-off window reduced to the
+measured pulse (step 5); the rule, primitive, migrations and audit
+corrections recorded in notes/design-flaws.md Flaw 13, and the user's
+idf.py build passing with the header closed (step 6). At the user's request
+all flaw-number tags were removed from the touched source comments, with the
+rationale kept as pointers to notes/design-flaws.md.
+
+Note (checked against the current code, 2026-12-18): the audit is partially
+superseded — encoder_setup and sensor attach already configure pins and build
+a failure ladder BEFORE attaching any ISR (prior passes), and rmt_tx_rx's
+stack-local callback_args is only referenced inside the frame that waits for
+the TX-done event and is cleared before return, so it dangles nowhere. The
+live defects are: six divergent queue+task machineries whose teardowns
+delete the dispatcher task and queue while items may be queued or in flight
+(sensor vTaskDelete+free(unit); timer vTaskDelete+free(tmr); encoder same);
+the sensor ISR (and its debouncing twin) mutating unit->latch/data with no
+lock against task-context updates; gpio_debouncing's edge ISR writing the
+64-bit non-atomic mask/latch with no critical section while the debouncing
+task touches the same fields; rmt's one-file-two-policies (TX-done arming in
+ISR, RX via queue) with the dead callback parameter of rmt_setup_tx; and
+gpio_get_pulse_time holding interrupts off across the whole call (up to the
+10 s default), not just the measured pulse.
+
+DONE: F13 step 1 — state the rule and build the shared primitive isr_work (sys/sys/isr_work.{c,h})
+Carried out. New module (sys component). Rule stated in the header: one
+fixed-size item is value-copied into the driver's queue (the queue owns it);
+pointer payloads must outlive delivery (producer-hold or flush-before-free
+contract); post is ISR-safe (one atomic pending increment before the
+FromISR/normal send, counted back on drop, with the ISR yield handled
+end-to-end); dispatcher tasks are created lazily and live for the driver's
+lifetime (the Flaw 10 dispatcher policy) — no hard-kill; a pending counter
+backs isr_work_flush (drop queued items with exact accounting, then wait for
+the single in-flight callback, bounded) and isr_work_destroy (flush only).
+First draft of the teardown had a broken sentinel design and a negative
+counter; both rewritten (destroy = flush, sentinel dropped; flush subtracts
+exactly the items it resets). isr_work.c added to the sys component.
+
+DONE: F13 step 2 — migrate uart and timer alarm machinery to isr_work (sys/drivers/uart.c, sys/drivers/timer.c)
+Carried out. uart: the global deferred_q + hand-rolled "uart" task became one
+isr_work instance ("uart", uart_deferred_run), the four ISR posts are
+isr_work_post calls (the ISR yield now handled correctly end-to-end; the old
+xQueueSendFromISR carried a woken flag only for part of the path), the
+console setup block collapses into isr_work_create. timer: the alarm queue +
+"tmral" task became one isr_work instance; timer_cb posts the {unit} item
+through isr_work_post (its now-unused yield flag removed); the teardown's
+vTaskDelete + vQueueDelete + free(tmr) — which could delete the dispatcher
+mid-callback and then free the driver struct under it — became
+isr_work_destroy (flush) before the free.
+
+DONE: F13 step 3 — migrate encoder and sensor to isr_work, drain before free (sys/drivers/encoder.c, sys/drivers/sensor.c)
+Carried out. encoder: queue + hand-rolled "encoder" task became one isr_work
+instance; unsetup now flushes the dispatch BEFORE freeing the encoder handle
+for EVERY encoder — the old code only tore the machinery down for the last
+one and freed h for the others with items still queued; the portDISABLE_
+INTERRUPTS wrapper around unsetup is gone (a flush blocks — vTaskDelay —
+and the detach path's disables were protecting nothing the detaches+driver
+locks don't); the ISR's xQueueSendFromISR(...,NULL) (a woken-less post, a
+lost yield) is isr_work_post. sensor: queue + hand-rolled calloc-per-item
+"sensor" task became one isr_work instance; sensor_queue_callbacks posts
+through isr_work_post (both branches collapsed); unsetup flushes before
+free(unit) for EVERY sensor instead of vTaskDelete + queue delete on the
+last one.
+
+DONE: F13 step 4 — lock the fields that two contexts touch (sys/drivers/sensor.c, sys/drivers/sensor.h, sys/drivers/gpio_debouncing.c)
+Carried out. sensor: sensor_instance_t gains a shared `portMUX_TYPE slck`;
+the edge ISR wraps its {data, latch} mutation + queue post in the _ISR
+variant, the debouncing() task twin and sensor_update_data wrap theirs in
+the plain portENTER_CRITICAL (a mutex does not stop an ISR), the spinlock is
+initialized at instance creation. gpio_debouncing: the edge ISR's 64-bit
+mask/mask_ext read-modify-write and the debouncing task's field accesses now
+share debouncing_mux — the ISR takes the _ISR variant; the task takes the
+plain variant per channel (callback read + mutation inside the section, the
+callback call outside it), and the old in-task portENTER_CRITICAL_ISR misuse
+is replaced.
+
+DONE: F13 step 5 — rmt policy statement, dead parameter, gpio pulse measure (sys/drivers/rmt.c, sys/drivers/rmt.h, sys/drivers/gpio.c)
+Carried out. rmt: the one-file policy (hardware-only TX-done arming in ISR,
+args owned by the waiting rmt_tx_rx frame; user callbacks never in ISR) is
+stated at tx_end, at rmt_callback_t's removal in rmt.h and on the
+rmt_device_t.tx.callback field (now internal-only); rmt_setup_tx lost the
+dead callback parameter (every caller — dhtxx, ping28015, nzr — passed
+NULL) and rmt_callback_t is gone. gpio: gpio_get_pulse_time takes interrupts
+off only around the measured pulse; both wait-for-pulse phases poll with
+interrupts on, so a missing echo can no longer freeze the machine for the
+whole (up to 10 s default) timeout.
+
+DONE: F13 step 6 — compile check and close out
+The user ran idf.py build — passed. F13 header closed. Compile-verified
+only; hardware-exercisable checks: a sensor GPIO callback during an
+unsetup of the same sensor (no callback on freed instance, dispatcher
+drains), two encoders set up and one removed while its deferred callback is
+pending, a timer destroyed while its alarm callback runs, a missing sonar
+echo (no more multi-second IRQ-off freeze; only the measured pulse window),
+a sensor GPIO toggle during continuous sensor_update_data reads (no torn
+{data, latch} values), and a rapid debounced GPIO chatter (edge ISR and
+scanning task no longer corrupt the 64-bit mask). All flaw-number tags were
+removed from the touched source comments at the user's request (see
+notes/design-flaws.md wording kept).
+
 
 TODO: Design flaw F14 — ownership/lifecycle convention for server handles and threads
 CoAP observe handles never freed; telnet callback destroyed while detached

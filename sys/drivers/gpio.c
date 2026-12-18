@@ -1156,14 +1156,15 @@ int gpio_get_pulse_time(uint8_t pin, uint8_t level, uint32_t timeout) {
     // Convert timeout to xthal_get_ccount units (ticks)
     timeout = timeout * (cpu_speed_hz() / 1000000.0);
 
-    portDISABLE_INTERRUPTS();
-
+    // Waiting phases (quiet state, leading edge) poll with interrupts ON:
+    // a missing pulse must not stall the machine for the whole (up to 10 s
+    // default) timeout. Interrupts go off only around the measured window,
+    // which is as short as the pulse itself.
     start = xthal_get_ccount();
 
     while (gpio_ll_pin_get(pin) != !level) {
         end = xthal_get_ccount();
         if ((end - start) >= timeout) {
-            portENABLE_INTERRUPTS();
             return -1;
         }
     }
@@ -1171,10 +1172,11 @@ int gpio_get_pulse_time(uint8_t pin, uint8_t level, uint32_t timeout) {
     while (gpio_ll_pin_get(pin) != level) {
         end = xthal_get_ccount();
         if ((end - start) >= timeout) {
-            portENABLE_INTERRUPTS();
             return -1;
         }
     }
+
+    portDISABLE_INTERRUPTS();
 
     start = xthal_get_ccount();
 

@@ -60,7 +60,13 @@ typedef int rmt_pulse_idle_t;
 typedef int rmt_idle_threshold_t;
 typedef int rmt_filter_ticks_thresh_t;
 
-typedef void (*rmt_callback_t)(int, void *);
+/*
+ * (Lua-RTOS) rmt's callback policy: the only TX-done callback is
+ * the internal hardware-only rx-arming hook (switch_rx, see
+ * rmt_device_t.tx.callback); user callbacks never run in ISR context, so
+ * there is no user callback type here. RX-done delivery goes through the
+ * channel queue (rmt_device_t.rx.q).
+ */
 
 typedef enum {
     RMTPulseRangeNSEC = 0,
@@ -107,7 +113,11 @@ typedef struct {
         rmt_pulse_range_t range;
         rmt_idle_level idle_level;
         float scale;
-        rmt_callback_t callback;
+        // (Lua-RTOS) Internal-only: set only to the hardware-only
+        // TX-done switch_rx hook while an rmt_tx_rx frame runs (the args
+        // are stack-owned by that frame). User callbacks never run in ISR
+        // policy: there is no user TX-done callback field.
+        void (*callback)(int, void *);
         void *callback_args;
         rmt_channel_handle_t tx_chan;
         rmt_encoder_handle_t tx_encoder;
@@ -177,7 +187,8 @@ driver_error_t *rmt_setup_rx(int pin, rmt_pulse_range_t range, rmt_filter_ticks_
  *          RMT_ERR_NOT_ENOUGH_MEMORY
  *          RMT_ERR_NO_MORE_RMT
  */
-driver_error_t *rmt_setup_tx(int pin, rmt_pulse_range_t pulse_range, rmt_idle_level idle_level, rmt_callback_t callback, int *deviceid);
+driver_error_t *rmt_setup_tx(int pin, rmt_pulse_range_t pulse_range,
+                             rmt_idle_level idle_level, int *deviceid);
 
 /**
  * @brief Unsetup a RMT device for transmit data, and free all resources.
