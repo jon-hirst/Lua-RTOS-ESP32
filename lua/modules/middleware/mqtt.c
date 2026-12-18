@@ -326,37 +326,41 @@ static int topic_matches_sub(const char *sub, const char *topic) {
     return 0;
 }
 
-// Add a topic to the subscription list, and subscribe the topic to the broker if client is
-// connected. Also, a Lua callback is linked with the topic.
-static int add_subs(lua_State *L, int index, mqtt_userdata *mqtt, const char *topic, int qos) {
-
-    // make sure that the exact same callback has not yet been added
-    void *luafunc = (void*)lua_topointer(L, index);
+// Is the exact same callback already subscribed? Non-throwing, must be
+// called with the mqtt mutex held.
+static mqtt_subs *find_subs(mqtt_userdata *mqtt, void *luafunc, const char *topic, int qos) {
     mqtt_subs *subs = mqtt->subs;
     while (subs) {
         if (subs->qos == qos && 0 == strcmp(subs->topic, topic) && subs->luafunc == luafunc) {
-            return 0; //return zero to indicate all is good
+            return subs;
         }
         subs = subs->next;
     }
 
-    // Create and populate subscription structure
-    subs = (mqtt_subs *)calloc(1, sizeof(mqtt_subs));
+    return NULL;
+}
+
+// Prepare a new subscription: allocate it, copy the topic and create the Lua
+// callback. Every failure throws a Lua error, so the mqtt mutex must NOT be
+// held when this runs (a throw with the mutex held would leave it held and
+// wedge the Paho receive thread, which takes the same mutex).
+static mqtt_subs *subs_new(lua_State *L, int index, const char *topic, int qos) {
+    mqtt_subs *subs = (mqtt_subs *)calloc(1, sizeof(mqtt_subs));
     if (!subs) {
-        return luaL_exception_extended(L, LUA_MQTT_ERR_NOT_ENOUGH_MEMORY, NULL);
+        luaL_exception_extended(L, LUA_MQTT_ERR_NOT_ENOUGH_MEMORY, NULL);
     }
 
     // Copy topic & QOS
     subs->topic = strdup(topic);
     subs->qos = qos;
-    subs->luafunc = luafunc;
+    subs->luafunc = (void*)lua_topointer(L, index);
 
     // Not subscribed yet
     subs->subscribed = 0;
 
     if (!subs->topic) {
         free(subs);
-        return luaL_exception_extended(L, LUA_MQTT_ERR_NOT_ENOUGH_MEMORY, NULL);
+        luaL_exception_extended(L, LUA_MQTT_ERR_NOT_ENOUGH_MEMORY, NULL);
     }
 
     // Create the lua callback
@@ -365,25 +369,10 @@ static int add_subs(lua_State *L, int index, mqtt_userdata *mqtt, const char *to
         free(subs->topic);
         free(subs);
 
-        return luaL_exception_extended(L, LUA_MQTT_ERR_NOT_ENOUGH_MEMORY, NULL);
+        luaL_exception_extended(L, LUA_MQTT_ERR_NOT_ENOUGH_MEMORY, NULL);
     }
 
-    // Add the subscription to the subscription list
-    subs->next = mqtt->subs;
-    mqtt->subs = subs;
-
-    if (MQTTAsync_isConnected(mqtt->client)) {
-        // If client is connected, subscribe to topic now
-        int rc;
-
-        if ((rc = MQTTAsync_subscribe(mqtt->client, topic, qos, NULL)) != MQTTASYNC_SUCCESS) {
-            return rc;
-        } else {
-            subs->subscribed = 1;
-        }
-    }
-
-    return 0;
+    return subs;
 }
 
 // Subscribe all pending topics to the broker
@@ -800,6 +789,8 @@ static int lmqtt_subscribe(lua_State* L) {
     int rc;
     int qos;
     const char *topic;
+    void *luafunc;
+    mqtt_subs *subs;
 
     // Get user data
     mqtt_userdata *mqtt = (mqtt_userdata *) luaL_checkudata(L, 1, "mqtt.cli");
@@ -812,12 +803,57 @@ static int lmqtt_subscribe(lua_State* L) {
         return luaL_exception_extended(L, LUA_MQTT_ERR_CANT_SUBSCRIBE, "enable persistence for a qos > 0");
     }
 
-    // Add subscription
+    luafunc = (void*)lua_topointer(L, 4);
+
+    // Duplicated subscription check. Nothing is allocated yet, so the
+    // common case leaves here with nothing to free.
     mtx_lock(&mqtt->mtx);
-    if ((rc = add_subs(L, 4, mqtt, topic, qos)) != 0) {
+    subs = find_subs(mqtt, luafunc, topic, qos);
+    mtx_unlock(&mqtt->mtx);
+    if (subs) {
+        return 0;
+    }
+
+    // Prepare the subscription before the mutex is taken: every failure
+    // below throws a Lua error, and a throw with the mutex held would
+    // leave it held (the Paho receive thread takes the same mutex)
+    subs = subs_new(L, 4, topic, qos);
+
+    // Take the mutex: from here to unlock nothing throws
+    mtx_lock(&mqtt->mtx);
+
+    if (find_subs(mqtt, luafunc, topic, qos)) {
+        // Another thread subscribed the same callback while it was being
+        // prepared: discard the copy and report success
+        mtx_unlock(&mqtt->mtx);
+
+        luaS_callback_destroy(subs->callback);
+        free(subs->topic);
+        free(subs);
+
+        return 0;
+    }
+
+    // Add the subscription to the subscription list
+    subs->next = mqtt->subs;
+    mqtt->subs = subs;
+
+    rc = 0;
+    if (MQTTAsync_isConnected(mqtt->client)) {
+        // If client is connected, subscribe to topic now
+        if ((rc = MQTTAsync_subscribe(mqtt->client, topic, qos, NULL)) != MQTTASYNC_SUCCESS) {
+            // The subscription stays in the list, marked as not subscribed:
+            // subs_subscribe retries it on reconnect
+        } else {
+            subs->subscribed = 1;
+        }
+    }
+
+    mtx_unlock(&mqtt->mtx);
+
+    if (rc != 0) {
         return mqtt_emit_exeption(L, LUA_MQTT_ERR_CANT_SUBSCRIBE, rc);
     }
-    mtx_unlock(&mqtt->mtx);
 
     return 0;
 }

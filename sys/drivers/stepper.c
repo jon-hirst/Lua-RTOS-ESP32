@@ -495,7 +495,7 @@ static void acceleration_profile_task(void *args) {
  * Operation functions
  */
 driver_error_t *stepper_setup(uint8_t step_pin, uint8_t dir_pin, float min_spd, float max_spd, float max_acc, float stpu, uint8_t *unit) {
-    driver_error_t *error;
+    driver_error_t *error = NULL;
 #if CONFIG_LUA_RTOS_USE_HARDWARE_LOCKS
     driver_unit_lock_error_t *lock_error = NULL;
 #endif
@@ -518,15 +518,15 @@ driver_error_t *stepper_setup(uint8_t step_pin, uint8_t dir_pin, float min_spd, 
 
     if (i >= NSTEP) {
         // No free unit
-        mtx_unlock(&stepper_mutex);
-        return driver_error(STEPPER_DRIVER, STEPPER_ERR_NO_MORE_UNITS, NULL);
+        error = driver_error(STEPPER_DRIVER, STEPPER_ERR_NO_MORE_UNITS, NULL);
+        goto fail;
     }
 
     // Create RMT data circular buffer
     stepper[*unit].rmt_data = calloc(STEPPER_RMT_DATA_SIZE, sizeof(uint32_t));
     if (stepper[*unit].rmt_data == NULL) {
-        mtx_unlock(&stepper_mutex);
-        return driver_error(STEPPER_DRIVER, STEPPER_ERR_NOT_ENOUGH_MEMORY, NULL);
+        error = driver_error(STEPPER_DRIVER, STEPPER_ERR_NOT_ENOUGH_MEMORY, NULL);
+        goto fail;
     }
 
 	atomic_init(&active_mask, 0);
@@ -535,15 +535,13 @@ driver_error_t *stepper_setup(uint8_t step_pin, uint8_t dir_pin, float min_spd, 
 
     // Create acceleration task if not created yet
     if (acceleration_profile_task_h == NULL) {
-		int task_core_id = (esp_cpu_get_core_id() + 1) % 2;				
+		int task_core_id = (esp_cpu_get_core_id() + 1) % 2;
 
         if (xTaskCreatePinnedToCore(acceleration_profile_task, "stepper_accel", 1024, NULL, configMAX_PRIORITIES - 1, &acceleration_profile_task_h, task_core_id) != pdTRUE) {
-            free(stepper[*unit].rmt_data);
-            stepper[*unit].rmt_data = NULL;
-            mtx_unlock(&stepper_mutex);
-            return driver_error(STEPPER_DRIVER, STEPPER_ERR_NOT_ENOUGH_MEMORY, NULL);
+            error = driver_error(STEPPER_DRIVER, STEPPER_ERR_NOT_ENOUGH_MEMORY, NULL);
+            goto fail;
         }
-        
+
 	    syslog(LOG_INFO,"motion task at core %d", task_core_id);
     }
 
@@ -551,22 +549,21 @@ driver_error_t *stepper_setup(uint8_t step_pin, uint8_t dir_pin, float min_spd, 
     // Lock the step pin
     if ((lock_error = driver_lock(STEPPER_DRIVER, *unit, GPIO_DRIVER, step_pin, DRIVER_ALL_FLAGS, "STEP"))) {
         // Revoked lock on pin
-        mtx_unlock(&stepper_mutex);
-        return driver_lock_error(STEPPER_DRIVER, lock_error);
+        error = driver_lock_error(STEPPER_DRIVER, lock_error);
+        goto fail;
     }
 
     // Lock the dir pin
     if ((lock_error = driver_lock(STEPPER_DRIVER, *unit, GPIO_DRIVER, dir_pin, DRIVER_ALL_FLAGS, "DIR"))) {
         // Revoked lock on pin
-        mtx_unlock(&stepper_mutex);
-        return driver_lock_error(STEPPER_DRIVER, lock_error);
+        error = driver_lock_error(STEPPER_DRIVER, lock_error);
+        goto fail;
     }
 #endif
 
     // Configure DIR pin, as output, initial low
     if ((error = gpio_pin_output(dir_pin))) {
-        mtx_unlock(&stepper_mutex);
-        return error;
+        goto fail;
     }
 
     gpio_ll_pin_clr(dir_pin);
@@ -578,7 +575,6 @@ driver_error_t *stepper_setup(uint8_t step_pin, uint8_t dir_pin, float min_spd, 
     stepper[*unit].min_spd = min_spd;
     stepper[*unit].max_spd = max_spd;
     stepper[*unit].mac_acc = max_acc;
-    stepper[*unit].setup = 1;
     stepper[*unit].unit = *unit;
 
     // Create TX channel
@@ -594,21 +590,21 @@ driver_error_t *stepper_setup(uint8_t step_pin, uint8_t dir_pin, float min_spd, 
 
     err = rmt_new_tx_channel(&tx_chan_config, &stepper[*unit].tx_chan);
     if ((error = stepper_check(err))) {
-    	return error;
+    	goto fail;
     }
-    
+
     err = rmt_enable(stepper[*unit].tx_chan);
     if ((error = stepper_check(err))) {
-    	return error;
+    	goto fail;
     }
 
 	stepper_encoder_config_t config = {0};
-	
+
 	config.stepper = &stepper[*unit];
-	
+
     err = rmt_encoder(&config, &stepper[*unit].tx_encoder);
     if ((error = stepper_check(err))) {
-    	return error;
+    	goto fail;
     }
 
     // Install callbacks
@@ -618,16 +614,19 @@ driver_error_t *stepper_setup(uint8_t step_pin, uint8_t dir_pin, float min_spd, 
 
     err = rmt_tx_register_event_callbacks(stepper[*unit].tx_chan, &cbs, &stepper[*unit]);
     if ((err != ESP_ERR_INVALID_STATE) && (error = stepper_check(err))) {
-    	return error;
+    	goto fail;
     }
 
     if (!move_event_group) {
 		move_event_group = xEventGroupCreate();
 		if (move_event_group == NULL) {
-			mtx_unlock(&stepper_mutex);
-			return driver_error(STEPPER_DRIVER, STEPPER_ERR_NOT_ENOUGH_MEMORY, NULL);
+			error = driver_error(STEPPER_DRIVER, STEPPER_ERR_NOT_ENOUGH_MEMORY, NULL);
+			goto fail;
 		}
     }
+
+    // All resources are in place: the unit is now live
+    stepper[*unit].setup = 1;
 
     mtx_unlock(&stepper_mutex);
 
@@ -639,6 +638,34 @@ driver_error_t *stepper_setup(uint8_t step_pin, uint8_t dir_pin, float min_spd, 
            gpio_name(dir_pin));
 
     return NULL;
+
+    // Failure ladder: any error after the mutex is taken goes here. Unwind
+    // everything acquired so far, in reverse order, and leave the unit not
+    // setup.
+fail:
+    if (stepper[*unit].tx_encoder) {
+        rmt_del_encoder(stepper[*unit].tx_encoder);
+        stepper[*unit].tx_encoder = NULL;
+    }
+
+    if (stepper[*unit].tx_chan) {
+        rmt_disable(stepper[*unit].tx_chan);
+        rmt_del_channel(stepper[*unit].tx_chan);
+        stepper[*unit].tx_chan = NULL;
+    }
+
+#if CONFIG_LUA_RTOS_USE_HARDWARE_LOCKS
+    driver_unlock_all(STEPPER_DRIVER, *unit);
+#endif
+
+    if (stepper[*unit].rmt_data) {
+        free(stepper[*unit].rmt_data);
+        stepper[*unit].rmt_data = NULL;
+    }
+
+    mtx_unlock(&stepper_mutex);
+
+    return error;
 }
 
 driver_error_t *stepper_move(uint8_t unit, float units, float initial_spd, float target_spd, float acc, float jerk) {

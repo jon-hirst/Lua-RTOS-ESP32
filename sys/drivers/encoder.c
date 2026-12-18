@@ -289,15 +289,20 @@ driver_error_t *encoder_setup(int8_t a, int8_t b, int8_t sw, encoder_h_t **h) {
     encoder->SW = sw;
     encoder->state = R_START;
 
-    if ((error = gpio_pin_input(a))) { free(encoder); return error; }
-    if ((error = gpio_pin_input(b))) { free(encoder); return error; }
-
-    gpio_isr_attach(a, encoder_isr, GPIO_INTR_ANYEDGE, (void *)encoder);
-    gpio_isr_attach(b, encoder_isr, GPIO_INTR_ANYEDGE, (void *)encoder);
+    // Configure every pin before any ISR is attached: a failed pin
+    // configuration then frees the struct while no ISR can point at it
+    if ((error = gpio_pin_input(a))) { goto fail; }
+    if ((error = gpio_pin_input(b))) { goto fail; }
 
     if (sw >= 0) {
-        if ((error = gpio_pin_input(sw))) { free(encoder); return error; }
-        gpio_isr_attach(sw, encoder_isr, GPIO_INTR_ANYEDGE, (void *)encoder);
+        if ((error = gpio_pin_input(sw))) { goto fail; }
+    }
+
+    if ((error = gpio_isr_attach(a, encoder_isr, GPIO_INTR_ANYEDGE, (void *)encoder))) { goto fail; }
+    if ((error = gpio_isr_attach(b, encoder_isr, GPIO_INTR_ANYEDGE, (void *)encoder))) { goto fail; }
+
+    if (sw >= 0) {
+        if ((error = gpio_isr_attach(sw, encoder_isr, GPIO_INTR_ANYEDGE, (void *)encoder))) { goto fail; }
     }
 
     *h = encoder;
@@ -305,6 +310,20 @@ driver_error_t *encoder_setup(int8_t a, int8_t b, int8_t sw, encoder_h_t **h) {
     attached++;
 
     return NULL;
+
+    // Failure ladder: any ISR already attached must be removed before the
+    // struct it points to is freed
+fail:
+    gpio_isr_detach(a);
+    gpio_isr_detach(b);
+
+    if (sw >= 0) {
+        gpio_isr_detach(sw);
+    }
+
+    free(encoder);
+
+    return error;
 }
 
 driver_error_t *encoder_unsetup(encoder_h_t *h) {

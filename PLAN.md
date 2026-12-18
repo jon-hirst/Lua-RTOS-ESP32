@@ -3918,11 +3918,160 @@ IPv4 result, and any invalid RMT/i2c setup argument (was swallowed).
 User runs idf.py build. Update the Flaw 6 section in notes/design-flaws.md,
 move the steps to DONE.
 
-TODO: Design flaw F07 — uniform error-path cleanup convention for drivers and bindings
+DONE: Design flaw F07 — uniform error-path cleanup convention for drivers and bindings
 No goto-clean/RAII/exception-unwind convention; live instances: stepper_setup
 wedges the global stepper mutex permanently, rmt setup leaks mutex+queue+pins,
 sensor/encoder leave ISRs on freed structs, lmqtt_subscribe leaves mqtt->mtx held,
 levent_create calls free() on GC-managed Lua userdata (Flaw 7).
+
+The fix convention, stated once where step 1 implements it: a setup function
+that acquires resources in sequence unwinds them in reverse order through a
+single cleanup label — goto fail — instead of a hand-written ladder per error
+site; each already-acquired resource is released exactly where it was
+acquired from, and no error return path may leave a lock taken, an ISR
+attached or GC memory freed.
+
+Carried out across five steps: stepper_setup and rmt_setup_rx/rmt_setup_tx
+unwind through one fail label each and no longer hold their mutexes on any
+error path (stepper_setup also no longer marks the unit setup before the RMT
+channel exists); the rmt devices[].rx_config/tx_config flags, never written
+anywhere, are now set on completion so the already-setup guard and the
+internal unsetup paths work; sensor_setup's four teardown ladders are one
+label bounded by interfaces_configured, with the bare default: case routed
+through cleanup; encoder_setup configures all pins before attaching any ISR
+and detaches on failure; lmqtt_subscribe never holds mqtt->mtx across a
+throwing call (add_subs split into non-throwing find_subs and
+still-throwing subs_new); levent_create stops freeing GC-managed userdata
+and levent_broadcast stops double-unlocking. Flaw 7 section in
+notes/design-flaws.md updated.
+
+The fix convention, stated once where step 1 implements it: a setup function
+that acquires resources in sequence unwinds them in reverse order through a
+single cleanup label — goto fail — instead of a hand-written ladder per error
+site; each already-acquired resource is released exactly where it was
+acquired from, and no error return path may leave a lock taken, an ISR
+attached or GC memory freed.
+
+DONE: F07 step 1 — stepper_setup: unwind ladder (sys/drivers/stepper.c)
+Carried out. stepper_setup now unwinds through one fail label instead of
+returning with the global stepper mutex locked: every error from the unit
+search onwards goes to fail, which deletes the created RMT TX channel
+(rmt_disable + rmt_del_channel), deletes its encoder (rmt_del_encoder),
+releases the step/dir pin locks (driver_unlock_all), frees rmt_data and only
+then unlocks the mutex. stepper_setup also no longer marks the unit setup=1
+before the RMT channel exists — a mid-way failure used to leave a unit
+marked setup with no channel and, worse, with the mutex held forever —
+setup=1 is now the last step, and the ladder clears tx_chan/tx_encoder/
+rmt_data so a failed setup never leaves pointers behind. The early unit
+search, the rmt_data calloc, the acceleration task creation and the pin
+locks all share the same ladder (guarding NULLs), so there is exactly one
+exit per path.
+Every error return after mtx_lock(&stepper_mutex) (lines 596-622) leaves the
+global stepper mutex permanently locked and leaks the created RMT TX
+channel, its encoder and the step/dir pin locks. Build one goto fail ladder:
+unlock the mutex, free rmt_data, delete the TX channel and encoder, unlock
+the step/dir pins, on every failure path.
+
+DONE: F07 step 2 — rmt setup rx/tx: unwind ladder and dead config flags (sys/drivers/rmt.c)
+Carried out. rmt_setup_rx: the three error returns that held the global rmt
+mutex (new rx channel, rmt_enable, callback registration) now goto fail; the
+ladder disables and deletes the rx channel, gives back the pin lock
+(driver_unlock — the channel is not configured, so the pin is not really
+locked), deletes the receive queue on the second entry point (fail_queue)
+and then unlocks the mutex. The queue is now created before the pin lock so
+the lock failure has one thing to free, not two. rmt_setup_tx got the same
+ladder for new tx channel / enable / copy encoder / callback registration:
+delete channel, delete encoder, unlock pin, unlock mutex; its pin-lock
+failure keeps its early return because nothing is acquired before it.
+Both setups now also set devices[channel].rx_config / tx_config = 1 only
+when everything is in place, and the already-setup guard returns
+*deviceid = channel — until now those flags were never written anywhere, so
+the guard never fired, rmt_internal_unsetup_tx/rx were dead code, and
+rmt_unsetup_rx (called by dhtxx.c on sensor unattach) leaked the rx channel
+and queue on every call. Callers affected by the guard now firing: nzr.c
+(unsetups before re-setup), dhtxx.c and ping28015.c (tx then rx on one pin;
+rx_config is the separate flag, so both still get a channel).
+rmt_setup_rx failures after the global mutex (lines 417-434) leave the mutex
+locked and leak the receive queue + rx channel + pin lock; rmt_setup_tx
+(lines 532-556) has the same ladder. Rewind with one fail label using direct
+cleanup (vQueueDelete, rmt_del_channel, rmt_del_encoder, driver_unlock).
+Also: devices[channel].rx_config/tx_config are never set to 1 anywhere, so
+the "avoid to setup if yet setup" checks never fire and
+rmt_internal_unsetup_tx/rx are dead code — set the flag when setup
+completes.
+
+DONE: F07 step 3 — sensor_setup single fail ladder, encoder_setup ISR ordering (sys/drivers/sensor.c, sys/drivers/encoder.c)
+Carried out. sensor_setup: the four hand-written teardown ladders
+(mtx_destroy + free + pwbus_off) are one fail label now. The ladder mirrors
+sensor_unsetup in order — interrupt removal for the interfaces configured so
+far, sensor_gpio_unsetup/sensor_i2c_unsetup for them, the sensor's own
+unsetup once its setup step has run, then the mutex, the instance and the
+power bus off — bound by interfaces_configured, a counter incremented after
+each interface setup returns success, so an interface that never got
+configured is never unconfigured (which matters: sensor_gpio_unsetup clears
+the GPIO lock slot unconditionally, so unlocking a never-locked pin could
+clobber another driver's lock). The default: case in the interface switch no
+longer returns through nothing — it assigns the error to the same path as
+every other interface failure, so instance+mutex+pwbus are no longer leaked.
+encoder_setup: the sw pin's gpio_pin_input now runs before any ISR is
+attached, the ISR attaches check their driver_error_t* result (before, it
+was ignored), and the fail ladder detaches a, b and sw, then frees the
+struct — the old code freed the struct on the gpio_pin_input(sw) failure
+while the a and b ISR slots still pointed at it.
+sensor_setup writes the same teardown ladder (mtx_destroy + free + pwbus_off)
+four times and its default: case (line 461-463) returns without any cleanup —
+leaks instance+mutex and the interfaces already configured. Collapse into one
+fail ladder that tears down interfaces configured so far (as sensor_unsetup
+does), and route presetup/setup/postsetup and default failures through it.
+encoder_setup attaches ISRs to `encoder` (lines 295-301) before gpio_pin_input(sw)
+can fail — the failure path frees the struct while a and b ISR slots still
+point at it: configure all pins before attaching any ISR, and detach on any
+later failure.
+
+DONE: F07 step 4 — bindings: mqtt mtx left held, event free() on GC memory, double unlock (lua/modules/middleware/mqtt.c, lua/modules/sys/event.c)
+Carried out. lmqtt_subscribe no longer takes the mqtt mutex across a
+throwing call — the deeper problem behind the recorded mtx-held bug was
+that add_subs threw (calloc/strdup/luaS_callback_create all end in
+luaL_error, which longjmps) with the mutex held, so even the rc path could
+not have been fixed by unlocking before mqtt_emit_exeption. add_subs is now
+split: find_subs (non-throwing dup check, mutex held) and subs_new
+(allocations + callback creation, mutex NOT held, still throws); the
+connect-time MQTTAsync_subscribe stays under the mutex, which never throws
+now, and its rc is reported by mqtt_emit_exeption after unlock. A duplicate
+that appears while the subscription is being prepared is discarded (callback
+destroyed, memory freed) and reports success. lua_topointer for the
+callback identity is taken before any stack mutation. levent_create no
+longer calls free() on the lua_newuserdata block: the broadcast queue is
+created before the userdata is pushed, so the only failure after
+lua_newuserdata is the allocation itself, which throws — no failure path
+frees GC-managed memory. levent_ins_gc guards vQueueDelete(udata->q) with a
+NULL check. levent_broadcast's extra unlock on every path (unlock at the
+end of the listener loop and unlock again at the function tail) is gone —
+one lock at the top, release at the end of the loop, nothing unlocked
+twice.
+lmqtt_subscribe (lines 816-820) returns through mqtt_emit_exeption without
+unlocking mqtt->mtx — the whole Paho client wedges. levent_create (lines
+196-215) calls free() on the lua_newuserdata block — GC-managed memory; the
+queue allocation failure must not free it (metatable/gc handles it, or the
+metatable must be attached before creation so __gc owns cleanup). 
+levent_broadcast (lines 415-457) unlocks at 430 and again at 457 — double
+unlock on every path; restructure so the final unlock matches the one lock.
+
+DONE: F07 step 5 — compile check and close out
+The user ran idf.py build — passed. The Flaw 7 section in
+notes/design-flaws.md carries the fix summary and the stated convention.
+All five F07 steps closed. Compile-verified only; hardware-exercisable
+checks: a stepper setup with a busy step pin (was a permanent mutex wedge),
+an RMT setup on a pin already locked by another driver (was a mutex +
+queue + channel leak), re-setup of an RMT pin after rmt_unsetup_tx/rx
+(the internal unsetup paths were dead before), a sensor with an
+unsupported interface type (was a leak through the bare default: case),
+encoder setup on a busy sw pin (was ISRs left on freed memory), mqtt
+subscribe under OOM or a duplicate callback while connected (was
+mqtt->mtx left held), and event create/broadcast under queue-creation
+OOM (was free() on GC memory + double unlock).
+User runs idf.py build. Update the Flaw 7 section in notes/design-flaws.md
+with the fix summary, move steps 1-4 to DONE.
 
 TODO: Design flaw F08 — split the vm_hook watchdogs apart
 One count hook conflates SIGINT flag, wall-clock timeout, TWDT feeding and forced

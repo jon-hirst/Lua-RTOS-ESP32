@@ -252,6 +252,23 @@ files). Live instances:
 
 This is the single biggest generator of the recurring PLAN.md categories.
 
+Fixed by PLAN.md F07 (steps 1-4), with the convention stated in F07 itself:
+a setup that acquires resources in sequence unwinds them in reverse order
+through one cleanup label — goto fail — instead of a hand-written ladder
+per error site; no error path may leave a lock taken, an ISR attached or GC
+memory freed; a binding must not hold a mutex across a throwing call
+(luaL_error longjmps — `lua/modules/middleware/mqtt.c`'s
+lmqtt_subscribe/add_subs was the live example). stepper_setup (one ladder;
+unit marked setup only when fully built, channel/encoder/locks/memory
+freed), rmt_setup_rx/rmt_setup_tx (same, plus receive-queue creation before
+the pin lock; also made dead devices[].rx_config/tx_config flags real so
+the already-setup guard and the internal unsetup paths work at all),
+sensor_setup (four ladders collapsed to one, bounded by
+interfaces_configured so never-configured interfaces stay untouched, and
+the previously-bare `default:` case now goes through cleanup), encoder_setup
+(every gpio_pin_input before any ISR attach; ISR attach results checked;
+detach-on-fail before free) and the event/mqtt bindings.
+
 ## 8. `vm_hook`: four watchdogs collapsed into one count hook with global shared state
 
 SIGINT flag + wall-clock exec timeout + TWDT feeding + forced yield share one

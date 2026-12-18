@@ -355,20 +355,13 @@ driver_error_t *rmt_setup_rx(int pin, rmt_pulse_range_t range, rmt_filter_ticks_
 
     // Avoid to setup if yet setup for RX
     if (devices[channel].rx_config) {
+        *deviceid = channel;
+
         mtx_unlock(&mtx);
         return NULL;
     }
 
-#if CONFIG_LUA_RTOS_USE_HARDWARE_LOCKS
-    // Lock resources
-    driver_unit_lock_error_t *lock_error = NULL;
-
-    if ((lock_error = driver_lock(RMT_DRIVER, channel, GPIO_DRIVER, pin, DRIVER_ALL_FLAGS, NULL))) {
-        mtx_unlock(&mtx);
-
-        return driver_lock_error(RMT_DRIVER, lock_error);
-    }
-#endif
+    driver_error_t *error = NULL;
 
     // Create queue for receive
     QueueHandle_t receive_queue = xQueueCreate(1, sizeof(rmt_rx_done_event_data_t));
@@ -377,6 +370,16 @@ driver_error_t *rmt_setup_rx(int pin, rmt_pulse_range_t range, rmt_filter_ticks_
 
         return driver_error(RMT_DRIVER, RMT_ERR_NOT_ENOUGH_MEMORY, NULL);
     }
+
+#if CONFIG_LUA_RTOS_USE_HARDWARE_LOCKS
+    // Lock resources
+    driver_unit_lock_error_t *lock_error = NULL;
+
+    if ((lock_error = driver_lock(RMT_DRIVER, channel, GPIO_DRIVER, pin, DRIVER_ALL_FLAGS, NULL))) {
+        error = driver_lock_error(RMT_DRIVER, lock_error);
+        goto fail_queue;
+    }
+#endif
 
     // Set speed
     uint32_t speed = APB_CLK_FREQ;
@@ -404,7 +407,6 @@ driver_error_t *rmt_setup_rx(int pin, rmt_pulse_range_t range, rmt_filter_ticks_
 
     // Create new RX channel
     esp_err_t err;
-    driver_error_t *error;
 
     rmt_rx_channel_config_t rx_channel_cfg = {
         .clk_src = RMT_CLK_SRC_DEFAULT,
@@ -415,12 +417,12 @@ driver_error_t *rmt_setup_rx(int pin, rmt_pulse_range_t range, rmt_filter_ticks_
 
     err = rmt_new_rx_channel(&rx_channel_cfg, &devices[channel].rx.rx_chan);
     if ((error = rmt_check(err))) {
-    	return error;
+    	goto fail;
     }
 
     err = rmt_enable(devices[channel].rx.rx_chan);
     if ((err != ESP_ERR_INVALID_STATE) && (error = rmt_check(err))) {
-    	return error;
+    	goto fail;
     }
 
     // Install callbacks
@@ -430,7 +432,7 @@ driver_error_t *rmt_setup_rx(int pin, rmt_pulse_range_t range, rmt_filter_ticks_
 
     err = rmt_rx_register_event_callbacks(devices[channel].rx.rx_chan, &cbs, receive_queue);
     if ((err != ESP_ERR_INVALID_STATE) && (error = rmt_check(err))) {
-    	return error;
+    	goto fail;
     }
 
     // Create mutex for channel, if not yet created
@@ -442,11 +444,35 @@ driver_error_t *rmt_setup_rx(int pin, rmt_pulse_range_t range, rmt_filter_ticks_
     devices[channel].rx.range = range;
     devices[channel].rx.q = receive_queue;
 
+    // All resources are in place: the device is now live for RX
+    devices[channel].rx_config = 1;
+
     *deviceid = channel;
 
     mtx_unlock(&mtx);
 
     return NULL;
+
+    // Failure ladder: unwind the RX channel and the receive queue. The
+    // device is left not configured for RX, its pin is left at -1 so the
+    // channel goes back to the free pool.
+fail:
+    if (devices[channel].rx.rx_chan) {
+        rmt_disable(devices[channel].rx.rx_chan);
+        rmt_del_channel(devices[channel].rx.rx_chan);
+        devices[channel].rx.rx_chan = NULL;
+
+#if CONFIG_LUA_RTOS_USE_HARDWARE_LOCKS
+        driver_unlock(RMT_DRIVER, channel, GPIO_DRIVER, pin);
+#endif
+    }
+
+fail_queue:
+    vQueueDelete(receive_queue);
+
+    mtx_unlock(&mtx);
+
+    return error;
 }
 
 driver_error_t *rmt_setup_tx(int pin, rmt_pulse_range_t range, rmt_idle_level idle_level, rmt_callback_t callback, int *deviceid) {
@@ -484,6 +510,8 @@ driver_error_t *rmt_setup_tx(int pin, rmt_pulse_range_t range, rmt_idle_level id
 
     // Avoid to setup if yet setup for TX
     if (devices[channel].tx_config) {
+        *deviceid = channel;
+
         mtx_unlock(&mtx);
         return NULL;
     }
@@ -518,7 +546,7 @@ driver_error_t *rmt_setup_tx(int pin, rmt_pulse_range_t range, rmt_idle_level id
 
     // Create new TX channel
     esp_err_t err;
-    driver_error_t *error;
+    driver_error_t *error = NULL;
 
     rmt_tx_channel_config_t tx_chan_config = {
 		.clk_src = RMT_CLK_SRC_DEFAULT, // select clock source
@@ -531,19 +559,19 @@ driver_error_t *rmt_setup_tx(int pin, rmt_pulse_range_t range, rmt_idle_level id
 
     err = rmt_new_tx_channel(&tx_chan_config, &devices[channel].tx.tx_chan);
     if ((error = rmt_check(err))) {
-    	return error;
+    	goto fail;
     }
 
     err = rmt_enable(devices[channel].tx.tx_chan);
     if ((err != ESP_ERR_INVALID_STATE) && (error = rmt_check(err))) {
-    	return error;
+    	goto fail;
     }
 
     // Create encoder
     rmt_copy_encoder_config_t config;
     err = rmt_new_copy_encoder(&config, &devices[channel].tx.tx_encoder);
     if ((error = rmt_check(err))) {
-    	return error;
+    	goto fail;
     }
 
     // Install callbacks
@@ -553,7 +581,7 @@ driver_error_t *rmt_setup_tx(int pin, rmt_pulse_range_t range, rmt_idle_level id
 
     err = rmt_tx_register_event_callbacks(devices[channel].tx.tx_chan, &cbs, NULL);
     if ((err != ESP_ERR_INVALID_STATE) && (error = rmt_check(err))) {
-    	return error;
+    	goto fail;
     }
 
     // Create mutex for channel, if not yet created
@@ -565,11 +593,37 @@ driver_error_t *rmt_setup_tx(int pin, rmt_pulse_range_t range, rmt_idle_level id
     devices[channel].tx.range = range;
     devices[channel].tx.idle_level = idle_level;
 
+    // All resources are in place: the device is now live for TX
+    devices[channel].tx_config = 1;
+
     *deviceid = channel;
 
     mtx_unlock(&mtx);
 
     return NULL;
+
+    // Failure ladder: unwind the TX channel and its encoder. The device is
+    // left not configured for TX, its pin is left at -1 so the channel goes
+    // back to the free pool.
+fail:
+    if (devices[channel].tx.tx_chan) {
+        rmt_disable(devices[channel].tx.tx_chan);
+        rmt_del_channel(devices[channel].tx.tx_chan);
+        devices[channel].tx.tx_chan = NULL;
+
+#if CONFIG_LUA_RTOS_USE_HARDWARE_LOCKS
+        driver_unlock(RMT_DRIVER, channel, GPIO_DRIVER, pin);
+#endif
+    }
+
+    if (devices[channel].tx.tx_encoder) {
+        rmt_del_encoder(devices[channel].tx.tx_encoder);
+        devices[channel].tx.tx_encoder = NULL;
+    }
+
+    mtx_unlock(&mtx);
+
+    return error;
 }
 
 driver_error_t *rmt_rx(int deviceid, rmt_item_t *rx, size_t rx_pulses, uint32_t timeout) {

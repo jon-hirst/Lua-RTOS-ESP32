@@ -385,6 +385,11 @@ driver_error_t *sensor_setup(const sensor_t *sensor, sensor_setup_t *setup, sens
     sensor_instance_t *instance = NULL;
     int i = 0;
 
+    // How many interfaces were configured before the first failure, and
+    // whether the sensor's own setup step has already run
+    int interfaces_configured = 0;
+    int sensor_ready = 0;
+
     // Sanity checks
     if (!sensor->acquire) {
         //return driver_error(SENSOR_DRIVER, SENSOR_ERR_ACQUIRE_UNDEFINED, NULL);
@@ -435,14 +440,7 @@ driver_error_t *sensor_setup(const sensor_t *sensor, sensor_setup_t *setup, sens
     // Call to specific pre setup function, if any
     if (instance->sensor->presetup) {
         if ((error = instance->sensor->presetup(instance))) {
-            mtx_destroy(&instance->mtx);
-            free(instance);
-
-			#if (CONFIG_LUA_RTOS_POWER_BUS_PIN >= 0)
-				pwbus_off();
-			#endif
-
-            return error;
+            goto fail;
         }
     }
 
@@ -459,62 +457,89 @@ driver_error_t *sensor_setup(const sensor_t *sensor, sensor_setup_t *setup, sens
                 case UART_INTERFACE: error = sensor_uart_setup(i, instance);break;
                 case INTERNAL_INTERFACE: break;
                 default:
-                    return driver_error(SENSOR_DRIVER, SENSOR_ERR_INTERFACE_NOT_SUPPORTED, NULL);
+                    error = driver_error(SENSOR_DRIVER, SENSOR_ERR_INTERFACE_NOT_SUPPORTED, NULL);
                     break;
             }
 
             if (error) {
                 break;
             }
+
+            interfaces_configured = i + 1;
         }
     }
 
     if (error) {
-        mtx_destroy(&instance->mtx);
-        free(instance);
-
-		#if (CONFIG_LUA_RTOS_POWER_BUS_PIN >= 0)
-			pwbus_off();
-		#endif
-
-		return error;
+        goto fail;
     }
 
     // Call to specific setup function
     if (instance->sensor->setup) {
         if ((error = instance->sensor->setup(instance))) {
-            mtx_destroy(&instance->mtx);
-            free(instance);
-
-			#if (CONFIG_LUA_RTOS_POWER_BUS_PIN >= 0)
-				pwbus_off();
-			#endif
-
-            return error;
+            goto fail;
         }
     }
 
-    *unit = instance;
+    // The sensor is configured: a later failure now goes through the
+    // sensor's own unsetup, as a full sensor_unsetup would
+    sensor_ready = 1;
 
     attached++;
 
     // Call to specific postsetup function
     if (instance->sensor->postsetup) {
         if ((error = instance->sensor->postsetup(instance))) {
-            *unit = NULL;
-            attached--;
-            mtx_destroy(&instance->mtx);
-            free(instance);
-
-			#if (CONFIG_LUA_RTOS_POWER_BUS_PIN >= 0)
-				pwbus_off();
-			#endif
-
-            return error;
+            goto fail;
         }
     }
 
+    *unit = instance;
+
     return NULL;
+
+    // Failure ladder: unwind everything acquired, in the order
+    // sensor_unsetup would, then destroy the instance
+fail:
+    if (sensor_ready) {
+        attached--;
+    }
+
+    // Remove interrupts for the interfaces configured so far
+    for(i = 0; i < interfaces_configured; i++) {
+        if (sensor->interface[i].flags & SENSOR_FLAG_ON_OFF) {
+            if (sensor->interface[i].flags & SENSOR_FLAG_DEBOUNCING) {
+                gpio_debouncing_unregister(instance->setup[i].gpio.gpio);
+            } else {
+                gpio_isr_detach(instance->setup[i].gpio.gpio);
+            }
+        }
+    }
+
+    // Undo the interfaces configured so far
+    for(i = 0; i < interfaces_configured; i++) {
+        if (!(sensor->interface[i].flags & SENSOR_FLAG_CUSTOM_INTERFACE_INIT) && sensor->interface[i].type) {
+            switch (sensor->interface[i].type) {
+                case GPIO_INTERFACE: sensor_gpio_unsetup(i, instance);break;
+                case I2C_INTERFACE: sensor_i2c_unsetup(i, instance);break;
+                default:
+                    break;
+            }
+        }
+    }
+
+    // The sensor's own unsetup, if its setup step has run
+    if (sensor_ready && instance->sensor->unsetup) {
+        instance->sensor->unsetup(instance);
+    }
+
+    mtx_destroy(&instance->mtx);
+    free(instance);
+
+#if (CONFIG_LUA_RTOS_POWER_BUS_PIN >= 0)
+    pwbus_off();
+#endif
+
+    return error;
 }
 
 driver_error_t *sensor_unsetup(sensor_instance_t *unit) {

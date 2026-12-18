@@ -192,9 +192,20 @@ static int remove_listener(lua_State* L, event_userdata_t *udata) {
 }
 
 static int levent_create( lua_State* L ) {
+    // Create a queue for sync this event with the termination of the
+    // listeners, when using broadcast(true). It is created before the
+    // userdata is pushed: the only failure after lua_newuserdata is the
+    // allocation itself, which throws, so no failure path is left that
+    // would free() GC-managed memory.
+    QueueHandle_t q = xQueueCreate(10, sizeof(uint8_t));
+    if (!q) {
+        return luaL_exception(L, EVENT_ERR_NOT_ENOUGH_MEMORY);
+    }
+
     // Create user data
     event_userdata_t *udata = (event_userdata_t *)lua_newuserdata(L, sizeof(event_userdata_t));
     if (!udata) {
+        vQueueDelete(q);
         return luaL_exception(L, EVENT_ERR_NOT_ENOUGH_MEMORY);
     }
 
@@ -206,14 +217,7 @@ static int levent_create( lua_State* L ) {
     // Create the listener list
     lstinit(&udata->listeners, 1, LIST_DEFAULT);
 
-    // Create a queue for sync this event with the termination of the
-    // listeners, when using broadcast(true)
-    udata->q = xQueueCreate(10, sizeof(uint8_t));
-    if (!udata->q) {
-        mtx_destroy(&udata->mtx);
-        free(udata);
-        return luaL_exception(L, EVENT_ERR_NOT_ENOUGH_MEMORY);
-    }
+    udata->q = q;
 
     luaL_getmetatable(L, "event.ins");
     lua_setmetatable(L, -2);
@@ -453,8 +457,9 @@ static int levent_broadcast( lua_State* L ) {
         twdt_resume(wdt_held);
     }
 
+    // The mutex was released above (this function's one lock at the top),
+    // and no lock is taken after it: there is nothing else to unlock
     lua_pushboolean(L, 1);
-    mtx_unlock(&udata->mtx);
     return 1;
 }
 
@@ -480,7 +485,9 @@ static int levent_ins_gc (lua_State *L) {
             idx = lstnext(&udata->listeners, idx);
         }
 
-        vQueueDelete((QueueHandle_t)udata->q);
+        if (udata->q) {
+            vQueueDelete((QueueHandle_t)udata->q);
+        }
 
         mtx_destroy(&udata->mtx);
         lstdestroy(&udata->listeners, 0);
